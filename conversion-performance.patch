@@ -1,0 +1,61 @@
+--- a/voter_pdf_to_excel.py
++++ b/voter_pdf_to_excel.py
+@@ -63,6 +63,13 @@
+     path.parent.mkdir(parents=True, exist_ok=True)
+     temporary = path.with_suffix(path.suffix + '.tmp')
+     temporary.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding='utf-8')
++    # A Windows status reader can briefly block atomic replacement.
++    for delay in (.01, .025, .05, .1, .2, .4):
++        try:
++            temporary.replace(path)
++            return
++        except PermissionError:
++            time.sleep(delay)
+     temporary.replace(path)
+ 
+ 
+@@ -109,7 +116,7 @@
+ 
+ def page_lines(page) -> list[Line]:
+     result = []
+-    for block in page.get_text('dict')['blocks']:
++    for block in page.get_text('dict', flags=pymupdf.TEXTFLAGS_DICT & ~pymupdf.TEXT_PRESERVE_IMAGES)['blocks']:
+         if block['type'] != 0:
+             continue
+         for line in block['lines']:
+--- a/chunavwala_worker.py
++++ b/chunavwala_worker.py
+@@ -3,6 +3,7 @@
+ from pathlib import Path
+ import re
+ import sys
++import time
+ from types import SimpleNamespace
+ from zipfile import ZipFile, ZIP_DEFLATED
+ 
+@@ -13,9 +14,15 @@
+ def run(folder: Path):
+     manifest = json.loads((folder / 'manifest.json').read_text(encoding='utf-8'))
+     status = json.loads((folder / 'status.json').read_text(encoding='utf-8'))
+-    def update(**changes):
++    last_update = 0.0
++    def update(*, page_progress=False, **changes):
++        nonlocal last_update
+         status.update(changes)
++        now = time.monotonic()
++        if page_progress and now - last_update < 1:
++            return
+         converter.write_json(folder / 'status.json', status)
++        last_update = now
+     try:
+         update(state='running', message='Checking PDFs and columns')
+         headers = converter.read_schema(Path(manifest['template']))[0] if manifest['template'] else converter.HEADERS
+@@ -61,7 +68,7 @@
+                             issues[str(page.number + 1)] = result['issues']
+                         status['finished_pages'] += 1
+                         item.update(page=page.number + 1, rows=len(entries))
+-                        update(message=f'{source["name"]} — page {page.number + 1} of {len(doc)}')
++                        update(page_progress=True, message=f'{source["name"]} — page {page.number + 1} of {len(doc)}')
+                     checks = converter.validate(entries, expected, True)
+                     if not expected:
+                         checks['structural_errors'].append('printed_totals_not_read')
