@@ -806,6 +806,7 @@ def artifact_runtime():
 
 # Above this size the other writers, which hold every cell in memory, are slow and can run out of it.
 STREAMING_ROWS = 5_000
+EXTRA_WIDTHS = {'BoothEng': 85, 'SectionEng': 32}  # only in the corrected Excel
 
 
 def write_excel_streaming(payload: dict, output: Path) -> None:
@@ -814,7 +815,7 @@ def write_excel_streaming(payload: dict, output: Path) -> None:
     options = {'constant_memory': True, 'tmpdir': str(output.parent), 'strings_to_formulas': False,
                'strings_to_numbers': False, 'strings_to_urls': False}
     base = {'font_name': 'Nirmala UI', 'font_size': 10, 'align': 'left', 'valign': 'vcenter'}
-    widths = dict(zip(HEADERS, [10, 10, 12, 32, 32, 85, 10, 32, 24, 30, 18, 30, 8, 16, 15, 18, 32, 32]))
+    widths = dict(zip(HEADERS, [10, 10, 12, 32, 32, 85, 10, 32, 24, 30, 18, 30, 8, 16, 15, 18, 32, 32])) | EXTRA_WIDTHS
     with xlsxwriter.Workbook(str(output), options) as wb:
         text = wb.add_format({**base, 'num_format': '@'})
         number = wb.add_format({**base, 'num_format': '0'})
@@ -872,7 +873,7 @@ def export_excel(payload: dict, output: Path, review_dir: Path) -> str:
         for row in payload['rows']:
             ws.append(row)
         widths = [10, 10, 12, 32, 32, 85, 10, 32, 24, 30, 18, 30, 8, 16, 15, 18, 32, 32]
-        width_by_header = dict(zip(HEADERS, widths))
+        width_by_header = dict(zip(HEADERS, widths)) | EXTRA_WIDTHS
         for col, header in enumerate(payload['headers'], 1):
             ws.column_dimensions[openpyxl.utils.get_column_letter(col)].width = width_by_header[header]
         for row in ws:

@@ -18,15 +18,15 @@ from voter_pdf_to_excel import DIGITS, REPEATED_CLUSTER, REPEATED_SIGN, write_js
 NAME_FIELDS = ('NirvachakName', 'RelativeName')
 SCOPES = {'names': NAME_FIELDS, 'address': ('LoksabhaName', 'AssemblyName', 'Booth', 'Section')}
 MAX_WORDS = 12
-# Which voters a correction may change. The old roll has typing mistakes of its own, and one
-# spelling can be right for one voter and wrong for another, so this limits each correction.
-ALL = 'all'      # added by hand: every voter
-SAFE = 'safe'    # converter mistake: every voter, unless the voter's own MDB record disagrees
-MDB = 'mdb'      # spelling: only voters whose own MDB record has the corrected word
+# Which voters a correction may change. The MDB can show that the first spelling is right for
+# one voter and wrong for another, so this limits each correction.
+ALL = 'all'        # added by hand: every voter
+SAFE = 'safe'      # converter mistake: every voter, unless the voter's own MDB record disagrees
+EDITED = 'edited'  # converter mistake with a correction typed by the user: every voter, unless
+                   # the voter's own MDB record has the first spelling
 
-SPLIT, REPEATED, SIGN, WRONG_R, SPELLING, SYMBOL = (
-    'False space inside a word', 'Letters repeated', 'Vowel sign repeated', 'र written as ऋ',
-    'Spelling differs', 'Only a dot or symbol differs')
+SPLIT, REPEATED, SIGN, WRONG_R = (
+    'False space inside a word', 'Letters repeated', 'Vowel sign repeated', 'र written as ऋ')
 INVISIBLE = re.compile('[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u200b-\u200f\ufeff]')
 WORD = re.compile(r'\S+')
 # Sections are printed as 1-नाम, so the number is separate from the first word of the name.
@@ -50,17 +50,15 @@ def similarity(first: str, second: str) -> float:
 
 # ---------------------------------------------------------------- saved dictionary
 
-def entry_id(scope: str, wrong: str, correct: str, where: str) -> str:
-    # A word can have several MDB-confirmed spellings, but only one general correction.
-    key = f'{scope}\0{wrong}' + (f'\0{correct}' if where == MDB else '')
-    return hashlib.sha1(key.encode()).hexdigest()[:16]
+def entry_id(scope: str, wrong: str) -> str:
+    return hashlib.sha1(f'{scope}\0{wrong}'.encode()).hexdigest()[:16]
 
 
 def make_entry(scope, wrong, correct, where=ALL, reason='Added by hand') -> dict:
     wrong, correct = normal(wrong), normal(correct)
     if scope not in SCOPES:
         raise ValueError('Choose Names or Address.')
-    if where not in (ALL, SAFE, MDB):
+    if where not in (ALL, SAFE, EDITED):
         raise ValueError('Unknown type of correction.')
     if not wrong or not correct:
         raise ValueError('Enter both the wrong word and the correct word.')
@@ -68,7 +66,7 @@ def make_entry(scope, wrong, correct, where=ALL, reason='Added by hand') -> dict
         raise ValueError(f'The wrong and correct words are the same: {wrong}')
     if max(len(wrong.split()), len(correct.split())) > MAX_WORDS or max(len(wrong), len(correct)) > 200:
         raise ValueError(f'Use {MAX_WORDS} words or fewer in one correction.')
-    return {'id': entry_id(scope, wrong, correct, where), 'scope': scope, 'wrong': wrong, 'correct': correct,
+    return {'id': entry_id(scope, wrong), 'scope': scope, 'wrong': wrong, 'correct': correct,
             'where': where, 'reason': str(reason)[:120], 'added_at': time.time()}
 
 
@@ -82,14 +80,29 @@ def save_dictionary(path: Path, entries: list[dict]) -> None:
 
 
 def add_entries(entries: list[dict], new: list[dict]) -> list[dict]:
-    """The newest general correction for a word replaces the earlier one."""
+    """The newest correction for a word replaces the earlier one."""
     merged = {entry['id']: entry for entry in entries}
     merged.update({entry['id']: entry for entry in new})
     return list(merged.values())
 
 
+def edit_entry(entries: list[dict], key: str, wrong, correct) -> tuple[list[dict], dict]:
+    """Change the words of one saved correction. Its place in the list stays the same."""
+    old = next((entry for entry in entries if entry['id'] == key), None)
+    if old is None:
+        raise ValueError('This word is no longer in the dictionary. Refresh the page.')
+    if (normal(wrong), normal(correct)) == (old['wrong'], old['correct']):
+        return entries, old
+    new = make_entry(old['scope'], wrong, correct, ALL if old['where'] == ALL else EDITED, old['reason'])
+    new['added_at'] = old['added_at']
+    if new['id'] != key and any(entry['id'] == new['id'] for entry in entries):
+        raise ValueError(f'The dictionary already has a correction for {new["wrong"]}.')
+    return [new if entry is old else entry for entry in entries], new
+
+
 def revision(entries: list[dict]) -> str:
-    pairs = sorted((entry['id'], entry['correct'], entry['where']) for entry in entries)
+    # Change the first word when the corrected Excel itself changes, so that older ones show as out of date.
+    pairs = ['english-address', *sorted((entry['id'], entry['correct'], entry['where']) for entry in entries)]
     return hashlib.sha1(json.dumps(pairs).encode()).hexdigest()[:16]
 
 
@@ -139,14 +152,16 @@ class Rules:
             if entry['where'] == ALL:
                 return entry
         if truth is None:
-            return next((entry for entry in entries if entry['where'] == SAFE), None)
+            return entries[0]
         current = normal(text)
         if current == truth:
             return None
         best, score = None, similarity(current, truth)
         for entry in entries:
-            if entry['where'] == MDB and f" {entry['correct']} " not in f' {truth} ':
-                continue
+            if entry['where'] == EDITED:
+                if f" {entry['wrong']} " in f' {truth} ':
+                    continue
+                return entry
             closeness = similarity(normal(text[:start] + entry['correct'] + text[end:]), truth)
             if closeness > score:
                 best, score = entry, closeness
@@ -249,27 +264,17 @@ def align(site: list[str], truth: list[str]) -> list[tuple[list[str], list[str]]
     return pairs[::-1]
 
 
-LETTERS_ONLY = re.compile('[^\u0900-\u093b\u093d-\u097f]')
-
-
-def judge(site_words: list[str], truth_words: list[str]) -> tuple[str, str, str, str] | None:
-    """(kind, reason, wrong, correct), or None when a word replacement cannot express it."""
+def judge(site_words: list[str], truth_words: list[str]) -> tuple[str, str, str] | None:
+    """(mistake, wrong, correct) for a converter mistake. Any other difference gives None: the newer
+    roll may simply spell the name in another way."""
     if not site_words or not truth_words:
         return None
     raw, truth = ' '.join(site_words), ' '.join(truth_words)
     wrong = normal(raw)
     if repair := converter_repair(raw, truth):
         if repair[1] and repair[1] != wrong:
-            return 'converter', repair[0], wrong, repair[1]
-    if extra_signs(truth) > extra_signs(wrong) and single_signs(truth) == single_signs(wrong):
-        return None  # The MDB has the typing mistake here.
-    a, b = LETTERS_ONLY.sub('', wrong), LETTERS_ONLY.sub('', truth)
-    if not a or not b:
-        return None
-    if a == b:
-        return 'spelling', SYMBOL, wrong, truth
-    # Below this the MDB simply has another name, which is not a spelling of this one.
-    return ('spelling', SPELLING, wrong, truth) if similarity(a, b) >= .7 else None
+            return repair[0], wrong, repair[1]
+    return None
 
 
 def house_key(value) -> str:
@@ -287,15 +292,15 @@ def compare(rows: list[dict], mdb: dict[str, dict]) -> dict:
     building (already in comparison form)."""
     counts = Counter(voters=len(rows), mdb_voters=len(mdb))
     vocabulary = {word for voter in mdb.values() for field in ('name', 'relative') for word in voter[field].split()}
-    found = {}                       # (scope, wrong) -> Counter of (kind, reason, correct)
+    found = {}                       # (scope, wrong) -> Counter of (reason, correct)
     exact = Counter()                # (scope, wrong, correct) where the correction equals the MDB word
     truths = {field: {} for field in NAME_FIELDS}
     agree = {field: bytearray(b'0' * len(rows)) for field in NAME_FIELDS}
     cache = {}
 
     def note(scope, result, truth_text):
-        kind, reason, wrong, correct = result
-        found.setdefault((scope, wrong), Counter())[kind, reason, correct] += 1
+        reason, wrong, correct = result
+        found.setdefault((scope, wrong), Counter())[reason, correct] += 1
         if correct == truth_text:
             exact[scope, wrong, correct] += 1
 
@@ -313,7 +318,7 @@ def compare(rows: list[dict], mdb: dict[str, dict]) -> dict:
                     left, right = raw[:m.end(1)].split()[-1], raw[m.end():].split()[0]
                     joined = normal_word(left + right)
                     if joined in vocabulary:
-                        note('names', ('converter', SPLIT, normal(left + ' ' + right), joined), None)
+                        note('names', (SPLIT, normal(left + ' ' + right), joined), None)
                 continue
             truth = voter[key]
             if normal(raw) == truth:
@@ -353,21 +358,15 @@ def compare(rows: list[dict], mdb: dict[str, dict]) -> dict:
             continue
         for a, b in align(text.split(), near.split()):
             result = judge(a, b)
-            if result and result[0] == 'converter':
+            if result:
                 note('address', result, ' '.join(b))
 
     suggestions = []
     for (scope, wrong), options in found.items():
-        faults, spellings = Counter(), Counter()
-        for (kind, reason, correct), number in options.items():
-            (faults if kind == 'converter' else spellings)[reason, correct] += number
-        if faults:
-            (reason, correct), _ = max(faults.items(), key=lambda item: (item[1], item[0]))
-            suggestions.append({**make_entry(scope, wrong, correct, SAFE, reason), 'kind': 'converter',
-                'trusted': exact[scope, wrong, correct] > 0 or (scope == 'names' and
-                    all(word in vocabulary for word in correct.split()))})
-        for reason, correct in spellings:
-            suggestions.append({**make_entry(scope, wrong, correct, MDB, reason), 'kind': 'spelling', 'trusted': False})
+        (reason, correct), _ = max(options.items(), key=lambda item: (item[1], item[0]))
+        suggestions.append({**make_entry(scope, wrong, correct, SAFE, reason),
+            'trusted': exact[scope, wrong, correct] > 0 or (scope == 'names' and
+                all(word in vocabulary for word in correct.split()))})
     for item in suggestions:
         item.update(affected=0, also_in_mdb=0)
 
@@ -384,7 +383,7 @@ def compare(rows: list[dict], mdb: dict[str, dict]) -> dict:
                     if text not in seen:
                         words = split_words(scope, text)
                         seen[text] = [entry for i in range(len(words)) for _, entries in rules.matches(scope, words, i)
-                                      for entry in entries if entry['where'] == SAFE]
+                                      for entry in entries]
                     for entry in seen[text]:
                         entry['also_in_mdb'] += 1
                     continue
@@ -395,10 +394,10 @@ def compare(rows: list[dict], mdb: dict[str, dict]) -> dict:
                     entry['affected'] += 1
     suggestions = [item for item in suggestions if item['affected']]
     for item in suggestions:
-        # Tick only clear converter faults. The newer roll may be the one with the right spelling.
+        # Tick only clear mistakes. The newer roll may be the one with the right spelling.
         item['recommended'] = item.pop('trusted') and item['also_in_mdb'] * 10 <= item['affected']
         del item['added_at']
-    suggestions.sort(key=lambda item: (item['kind'], not item['recommended'], -item['affected'], item['wrong']))
+    suggestions.sort(key=lambda item: (not item['recommended'], -item['affected'], item['wrong']))
     return {'counts': dict(counts), 'suggestions': suggestions,
             'truths': {field: {str(k): v for k, v in values.items()} for field, values in truths.items()},
             'agree': {field: values.decode() for field, values in agree.items()}}

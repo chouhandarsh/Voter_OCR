@@ -7,6 +7,7 @@ from pathlib import Path
 import sys
 import time
 
+from address_english import ENGLISH_COLUMNS, address_english
 import corrections
 import voter_pdf_to_excel as converter
 
@@ -98,10 +99,22 @@ def run_compare(folder: Path, state: dict, update) -> None:
            message=f'Comparison finished. {counts["matched"]:,} voters are in both files.')
 
 
+def add_english_columns(headers: list, rows: list[list]) -> None:
+    """Add the English address and section as the last columns, made from the corrected Hindi."""
+    for source, english in ENGLISH_COLUMNS.items():
+        position = headers.index(source)
+        headers.append(english)
+        for row in rows:
+            row.append(address_english(row[position]))
+
+
+def english_wanted(folder: Path) -> bool:
+    manifest = folder / 'manifest.json'
+    return not manifest.is_file() or json.loads(manifest.read_text(encoding='utf-8')).get('english') != 'blank'
+
+
 def run_apply(folder: Path, dictionary: Path, update) -> None:
     entries = corrections.load_dictionary(dictionary)
-    if not entries:
-        raise RuntimeError('The dictionary is empty. Add a correction first.')
     rules = corrections.Rules(entries)
     update(message='Reading the converted Excel')
     sheets = read_sheets(folder / SOURCE)
@@ -147,14 +160,18 @@ def run_apply(folder: Path, dictionary: Path, update) -> None:
                         used.update(entry['id'] for entry in hits)
                         row[position] = fixed
         payload['cover_sheet'] = {'sheet': cover_name, 'headers': cover_headers, 'rows': cover_rows}
+    with_english = english_wanted(folder)
+    if with_english:
+        update(message='Converting addresses and sections to English')
+        add_english_columns(headers, rows)
     applied = {'revision': corrections.revision(entries), 'cells': len(changes), 'voters': len(voters),
                'words': len(used), 'finished_at': time.time()}
-    if not changes:
+    if not changes and not with_english:
         for file in (FIXED, CHANGES):
             (folder / file).unlink(missing_ok=True)
         update(applied=applied, message='No word from the dictionary was found in this Excel, so nothing was changed.')
         return
-    update(message=f'Writing and checking the fixed Excel ({len(rows):,} rows)')
+    update(message=f'Writing and checking the corrected Excel ({len(rows):,} rows)')
     reports = folder / 'fix'
     reports.mkdir(exist_ok=True)
     temporary = folder / 'Fixed.writing.xlsx'
@@ -166,7 +183,9 @@ def run_apply(folder: Path, dictionary: Path, update) -> None:
                            for cell in change] for change in changes])
     temporary.replace(folder / FIXED)
     (folder / (CHANGES + '.tmp')).replace(folder / CHANGES)
-    update(applied=applied, message=f'Fixed {len(changes):,} cells for {len(voters):,} voters. The fixed Excel is ready.')
+    result = f'Corrected {len(changes):,} cells for {len(voters):,} voters.' if changes else 'No wrong words were found.'
+    update(applied=applied, message=f'{result} The corrected Excel is ready' +
+           (', with English addresses and sections.' if with_english else '.'))
 
 
 def main(folder: Path, task: str, dictionary: Path) -> int:

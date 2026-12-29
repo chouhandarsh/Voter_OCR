@@ -10,6 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import openpyxl
 from fastapi.testclient import TestClient
 import chunavwala_server as server
+from address_english import address_english
 import corrections as c
 import fix_worker
 import voter_pdf_to_excel as converter
@@ -46,10 +47,10 @@ class RulesTests(unittest.TestCase):
         self.assertEqual(safe.replace('names', text, c.normal(text))[0], text)  # MDB agrees with the space
         self.assertEqual(safe.replace('names', text, 'राजेश्चौधरी')[0], 'राजेश्चौधरी')
         self.assertEqual(safe.replace('names', text, None)[0], 'राजेश्चौधरी')
-        spelling = c.Rules([c.make_entry('names', 'कुमार', 'कूमार', c.MDB)])
-        self.assertEqual(spelling.replace('names', 'अजय कुमार', None)[0], 'अजय कुमार')
-        self.assertEqual(spelling.replace('names', 'अजय कुमार', 'अजय कुमारी')[0], 'अजय कुमार')
-        self.assertEqual(spelling.replace('names', 'अजय कुमार', 'अजय कूमार')[0], 'अजय कूमार')
+        edited = c.Rules([c.make_entry('names', 'राजेश् चौधरी', 'राजेश चौधरी', c.EDITED)])
+        self.assertEqual(edited.replace('names', text, c.normal(text))[0], text)  # MDB agrees with the space
+        self.assertEqual(edited.replace('names', text, 'राजेश्चौधरी')[0], 'राजेश चौधरी')  # the typed word wins
+        self.assertEqual(edited.replace('names', text, None)[0], 'राजेश चौधरी')
         by_hand = c.Rules([c.make_entry('names', 'कुमार', 'कूमार')])
         self.assertEqual(by_hand.replace('names', 'अजय कुमार', 'अजय कुमार')[0], 'अजय कूमार')
 
@@ -60,9 +61,21 @@ class RulesTests(unittest.TestCase):
             c.make_entry('names', ' ', 'राम')
         with self.assertRaises(ValueError):
             c.make_entry('house', '1', '2')
-        first = [c.make_entry('names', 'क', 'ख'), c.make_entry('names', 'क', 'ग', c.MDB), c.make_entry('names', 'क', 'घ', c.MDB)]
-        merged = c.add_entries(first, [c.make_entry('names', 'क', 'च')])
-        self.assertEqual(sorted(e['correct'] for e in merged), ['ग', 'घ', 'च'])
+        merged = c.add_entries([c.make_entry('names', 'क', 'ख'), c.make_entry('names', 'ग', 'घ')], [c.make_entry('names', 'क', 'च')])
+        self.assertEqual([(e['wrong'], e['correct']) for e in merged], [('क', 'च'), ('ग', 'घ')])
+
+    def test_edit_keeps_place_and_limit(self):
+        entries = [c.make_entry('names', 'क', 'ख', c.SAFE, c.SPLIT), c.make_entry('names', 'ग', 'घ')]
+        first, second = (entry['id'] for entry in entries)
+        self.assertEqual(c.edit_entry(entries, first, 'क', ' ख ')[0], entries)  # nothing changed
+        changed, entry = c.edit_entry(entries, first, 'क', 'च')
+        self.assertEqual((entry['id'], entry['where'], entry['reason'], entry['added_at']), (first, c.EDITED, c.SPLIT, entries[0]['added_at']))
+        self.assertEqual([e['correct'] for e in changed], ['च', 'घ'])
+        changed, entry = c.edit_entry(entries, second, 'ज', 'घ')
+        self.assertEqual((changed[1]['wrong'], entry['where']), ('ज', c.ALL))
+        for key, wrong, correct in ((second, 'क', 'घ'), (first, 'क', ''), (first, 'ख', 'ख'), ('none', 'क', 'ख')):
+            with self.assertRaises(ValueError):
+                c.edit_entry(entries, key, wrong, correct)
 
 
 class CompareTests(unittest.TestCase):
@@ -77,13 +90,12 @@ class CompareTests(unittest.TestCase):
         found, _ = self.suggestions(rows, {f'ABC{i:07d}': record(good) for i, (_, good, _) in enumerate(cases)})
         for site, good, reason in cases:
             item = found[c.normal(site), good]
-            self.assertEqual((item['kind'], item['reason'], item['recommended'], item['where']), ('converter', reason, True, c.SAFE))
+            self.assertEqual((item['reason'], item['recommended'], item['where']), (reason, True, c.SAFE))
 
-    def test_spelling_is_never_recommended_and_counts_confirmed_voters_only(self):
+    def test_different_spellings_are_not_listed(self):
         rows = [voter('ABC0000001', 'अजय कुमार'), voter('ABC0000002', 'विजय कुमार'), voter('NEW0000003', 'संजय कुमार')]
         found, result = self.suggestions(rows, {'ABC0000001': record('अजय कूमार'), 'ABC0000002': record('विजय कुमार')})
-        item = found['कुमार', 'कूमार']
-        self.assertEqual((item['recommended'], item['affected'], item['where']), (False, 1, c.MDB))
+        self.assertEqual(found, {})
         self.assertEqual((result['counts']['matched'], result['counts']['not_in_mdb'], result['counts']['all_match']), (2, 1, 1))
 
     def test_other_names_and_added_words_are_not_suggested(self):
@@ -102,6 +114,22 @@ class CompareTests(unittest.TestCase):
         rows = [voter('ABC0000001', 'राम', Section=f'1-मस्{Z} जिदिया', Booth=f'5 - स्कूल मतदान स्थल का पता : बस्ती')]
         found, _ = self.suggestions(rows, {'ABC0000001': record('राम', section='मस्जिदिया')})
         self.assertEqual(found['मस् जिदिया', 'मस्जिदिया']['scope'], 'address')
+
+
+class AddressEnglishTests(unittest.TestCase):
+    def test_words_short_forms_and_places(self):
+        cases = {
+            f'47 - प्राथमिक विद्यालय कटरा कक्ष संख्{Z}या-2 मतदान स्थल का पता : प्राथमिक विद्यालय कटरा, कटरा':
+                '47 - PRIMARY SCHOOL KATRA ROOM NO. 2 POLLING STATION ADDRESS : PRIMARY SCHOOL KATRA, KATRA',
+            '9 - प्रा०वि० परसा कक्ष सं0 2': '9 - PRIMARY SCHOOL PARSA ROOM NO. 2',
+            'पू0.मा0.वि0., महदेवा': 'JUNIOR HIGH SCHOOL, MAHDEVA', 'उ0प्रा0वि0 कटया': 'UPPER PRIMARY SCHOOL KATYA',
+            'प्रा0वि0मडनी': 'PRIMARY SCHOOL MADNI', 'राजकीय इण्टर कालेज बस्ती': 'GOVERNMENT INTER COLLEGE BASTI',
+            '1-रसूलपुर आंशिक': '1-RASULPUR ANSHIK', '२-छपिया (आं0)': '2-CHHAPIYA (ANSHIK)', '3-गोविन्दनगर': '3-GOVINDNAGAR',
+            '4-परसा शुक्ल': '4-PARSA SHUKLA', 'पी0एम0 श्री': 'PM SHRI', 'हा0से० स्कूल': 'HIGHER SECONDARY SCHOOL',
+            'कम्पोजिट.वि0. जू0हा0': 'COMPOSITE SCHOOL JUNIOR HIGH'}
+        for hindi, english in cases.items():
+            self.assertEqual(address_english(hindi), english)
+        self.assertIsNone(address_english(None))
 
 
 class FixFlowTests(unittest.TestCase):
@@ -123,7 +151,7 @@ class FixFlowTests(unittest.TestCase):
         self.rows = []
         for epic, name in (('ABC0000001', f'रहीमुन्{Z} निशा'), ('ABC0000002', 'अजय कुमार'), ('NEW0000003', f'रहीमुन्{Z} निशा')):
             row = dict.fromkeys(converter.HEADERS)
-            row.update(Page='0003', SerialNo=1, Epic=epic, NirvachakName=name, RelativeName='राम', House='1', Age=40,
+            row.update(Page='0003', SerialNo=1, Epic=epic, Booth='5 - प्रा0वि0 कटरा', Section='1-रसूलपुर आंशिक', NirvachakName=name, RelativeName='राम', House='1', Age=40,
                        NirvachakNameEng=converter.romanize(name), RelativeNameEng='RAM')
             self.rows.append(list(row.values()))
         cover = {'sheet': 'Cover details', 'headers': ['Source PDF', 'Sections', 'Cover text'],
@@ -147,7 +175,6 @@ class FixFlowTests(unittest.TestCase):
     def test_compare_add_apply_download_and_delete(self):
         base = f'/api/jobs/{self.job}'
         original = (self.folder / fix_worker.SOURCE).read_bytes()
-        self.assertEqual(self.post(base + '/apply').status_code, 400)  # empty dictionary
         self.assertEqual(self.post(base + '/compare', {'path': str(self.root / 'none.mdb')}).status_code, 400)
         self.assertEqual(self.client.get(base + '/download/fixed').status_code, 404)
         self.assertEqual(self.post(base + '/compare', {'path': str(self.mdb)}).status_code, 200)
@@ -157,6 +184,7 @@ class FixFlowTests(unittest.TestCase):
         found = self.client.get(base + '/suggestions').json()['suggestions']
         ticked = [item for item in found if item['recommended']]
         self.assertEqual([(item['wrong'], item['affected']) for item in ticked], [('रहीमुन् निशा', 2)])
+        self.assertEqual(len(found), 1)  # कुमार / कूमार is only another spelling
 
         reply = self.post('/api/dictionary/add', {'entries': ticked + [{'scope': 'address', 'wrong': 'मस् जिदिया', 'correct': 'मस्जिदिया'}]}).json()
         self.assertEqual(len(reply['entries']), 2)
@@ -174,19 +202,39 @@ class FixFlowTests(unittest.TestCase):
         name, english = converter.HEADERS.index('NirvachakName'), converter.HEADERS.index('NirvachakNameEng')
         for row in (self.rows[0], self.rows[2]):
             row[name], row[english] = 'रहीमुन्निशा', converter.romanize('रहीमुन्निशा')
-        self.assertEqual(saved, self.rows)  # nothing else changed
+        address = ['5 - PRIMARY SCHOOL KATRA', '1-RASULPUR ANSHIK']
+        self.assertEqual([cell.value for cell in book['Sheet1'][1]], converter.HEADERS + ['BoothEng', 'SectionEng'])
+        self.assertEqual(saved, [row + address for row in self.rows])  # nothing else changed
         self.assertEqual([cell.value for cell in book['Cover details'][2]], ['a.pdf', '1-मस्जिदिया', f'1-मस्{Z} जिदिया'])
         self.assertEqual((self.folder / fix_worker.SOURCE).read_bytes(), original)
         changes = list(csv.DictReader(self.client.get(base + '/download/changes').content.decode('utf-8-sig').splitlines()))
         self.assertEqual([(row['Excel row'], row['EPIC']) for row in changes], [('2', 'ABC0000001'), ('4', 'NEW0000003'), ('2', '')])
 
-        # Deleting a correction and applying again starts from the original Excel.
+        # An edited word is used the next time, and the corrected Excel shows as out of date until then.
         key = next(item['id'] for item in reply['entries'] if item['scope'] == 'names')
+        edited = self.post('/api/dictionary/update', {'id': key, 'wrong': 'रहीमुन् निशा', 'correct': 'रहीमुननिशा'}).json()
+        self.assertEqual((edited['entry']['correct'], edited['entry']['where']), ('रहीमुननिशा', c.EDITED))
+        self.assertNotEqual(edited['revision'], state['applied']['revision'])
+        self.post(base + '/apply')
+        row = next(openpyxl.load_workbook(self.folder / fix_worker.FIXED)['Sheet1'].iter_rows(min_row=2, values_only=True))
+        self.assertEqual((row[name], row[english]), ('रहीमुननिशा', converter.romanize('रहीमुननिशा')))
+        self.assertEqual(self.post('/api/dictionary/update', {'id': key, 'wrong': 'रहीमुन् निशा', 'correct': ' '}).status_code, 400)
+
+        # Deleting a correction and applying again starts from the original Excel.
         self.assertEqual(len(self.post('/api/dictionary/delete', {'ids': [key]}).json()['entries']), 1)
         backup = self.dictionary.with_name('dictionary_before_last_delete.json')
         self.assertEqual(len(c.load_dictionary(backup)), 2)
         self.post(base + '/apply')
         self.assertEqual(self.client.get(base + '/fix').json()['applied']['voters'], 0)
+
+    def test_empty_dictionary_still_adds_english_unless_it_is_off(self):
+        base = f'/api/jobs/{self.job}'
+        self.assertEqual(self.post(base + '/apply').status_code, 200)
+        state = self.client.get(base + '/fix').json()
+        self.assertEqual((state['state'], state['fixed_ready']), ('done', True), state['message'])
+        server.save_json(self.folder / 'manifest.json', {'english': 'blank'})
+        self.post(base + '/apply')
+        self.assertFalse(self.client.get(base + '/fix').json()['fixed_ready'])
 
     def test_errors_are_reported(self):
         self.assertEqual(self.client.post('/api/dictionary/add', json={'entries': []}).status_code, 403)
