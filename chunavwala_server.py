@@ -431,7 +431,9 @@ def get_fix(job_id: str):
 @app.get('/api/jobs/{job_id}/suggestions')
 def get_suggestions(job_id: str):
     path = job_folder(job_id) / 'suggestions.json'
-    return {'suggestions': json.loads(path.read_text(encoding='utf-8')) if path.is_file() else []}
+    found = json.loads(path.read_text(encoding='utf-8')) if path.is_file() else []
+    # Earlier comparisons also listed words that the MDB only spells differently.
+    return {'suggestions': [item for item in found if item['where'] == corrections.SAFE]}
 
 
 @app.post('/api/jobs/{job_id}/compare')
@@ -444,8 +446,7 @@ def compare_job(job_id: str, path: str = Body(..., embed=True)):
 
 @app.post('/api/jobs/{job_id}/apply')
 def apply_dictionary(job_id: str):
-    if not read_dictionary():
-        raise HTTPException(400, 'The dictionary is empty. Add a correction first.')
+    read_dictionary()  # report a damaged file here, before the work starts
     return start_fix(job_id, 'apply')
 
 
@@ -480,6 +481,17 @@ def add_to_dictionary(entries: list[dict] = Body(..., embed=True)):
         merged = corrections.add_entries(read_dictionary(), new)
         corrections.save_dictionary(DICTIONARY, merged)
     return dictionary_reply(merged)
+
+
+@app.post('/api/dictionary/update')
+def update_dictionary(key: str = Body(..., alias='id'), wrong: str = Body(...), correct: str = Body(...)):
+    with lock:
+        try:
+            entries, entry = corrections.edit_entry(read_dictionary(), key, wrong, correct)
+        except ValueError as error:
+            raise HTTPException(400, str(error))
+        corrections.save_dictionary(DICTIONARY, entries)
+    return {**dictionary_reply(entries), 'entry': entry}
 
 
 @app.post('/api/dictionary/delete')

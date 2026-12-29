@@ -74,28 +74,37 @@ After a conversion, the **Compare and fix** panel corrects the Excel in four ste
 
 1. **Compare with MDB**: choose the MDB of the same constituency. Voters are matched by
    EPIC number. The MDB is opened read-only.
-2. Review the words found. **Converter mistakes** are damaged PDF text (a false space
-   inside a word, repeated letters or signs, र read as ऋ), and clear ones are already ticked.
-   **Different spellings** are never ticked for you, because the newer roll may be right.
-3. **Add and apply** saves the ticked words in the dictionary and builds a fixed Excel.
-4. **Download fixed Excel**, and **Download list of changes** to see every changed cell.
+2. Review the **Conversion mistakes**: damaged PDF text such as a false space inside a word,
+   repeated letters or signs, or र read as ऋ. Clear ones are already ticked. Type over a
+   correct word to change it; the edit is saved in the dictionary at once. Words that the
+   MDB only spells differently are not listed, because the newer roll may be right.
+3. **Apply changes** saves the ticked words in the dictionary, corrects the Excel with every
+   word in the dictionary, and then makes the English text from the corrected Hindi.
+4. **Download corrected Excel**, and **Download list of changes** to see every changed cell.
 
-The original Excel is never changed. **Apply dictionary** also works without a comparison,
-so saved corrections can be used on later conversions. Applying always starts from the
-original Excel, so after deleting a word, apply again to undo it.
+The original Excel is never changed. **Apply changes** also works without a comparison or
+with an empty dictionary, so saved corrections and the English address can be used on any
+conversion. Applying always starts from the original Excel, so after deleting or editing a
+word, apply again.
+
+The corrected Excel has the 18 usual columns and two more at the end, `BoothEng` and
+`SectionEng`. Common words are translated (`प्रा0वि0` is `PRIMARY SCHOOL`, `कक्ष सं0-2` is
+`ROOM NO. 2`) and place names are written in English letters. The word list is in
+`address_english.py`. These columns are derived, not official spellings, and are left out
+when English transliterations are turned off for the conversion.
 
 Only whole words are replaced, never part of a longer word. Each correction has a limit:
 
 | Correction | Voters it can change |
 |---|---|
-| Converter mistake | Every voter, unless the voter's own MDB record disagrees |
-| Different spelling | Only voters whose own MDB record has that spelling |
+| Conversion mistake | Every voter, unless the voter's own MDB record disagrees |
+| Conversion mistake that you edited | Every voter, unless the voter's own MDB record has the wrong word |
 | Added by hand | Every voter |
 
 Names, relative names, constituency, booth and section are corrected, and English names are
 made again from the corrected Hindi. House numbers, ages and voter IDs are never replaced.
 
-The **Dictionary** section lists, searches, adds and deletes corrections. It is saved in
+The **Dictionary** section lists, searches, adds, edits and deletes corrections. It is saved in
 `dictionary/dictionary.json`, outside the job folders and outside Git. Copy that file to
 use the same dictionary on another PC. The state before the last delete is kept beside it
 as `dictionary_before_last_delete.json`.

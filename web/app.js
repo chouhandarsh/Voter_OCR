@@ -135,7 +135,7 @@ function displayStatus(data) {
   $('saved-path').textContent = $('downloads').hidden ? '' : 'Saved on this computer: ' + data.output_folder;
   displayLog(data.log?.trimEnd() || data.message || 'Waiting for processing to start…', Boolean(data.log));
   renderFiles(data.files, true);
-  if (terminal && data.downloads?.excel) openFix(); else $('fix-panel').hidden = true;
+  if (terminal && data.downloads?.excel) openFix(); else { $('fix-panel').hidden = true; renderSelection(); }
   if (terminal) { clearInterval(polling); polling = null; setBusy(false); $('convert').textContent = 'Convert folder'; }
 }
 async function poll() {
@@ -149,7 +149,7 @@ $('convert').onclick = () => {
   if (nameProblem(chosenName())) { error(nameProblem(chosenName())); $('job-name-input').focus(); return; }
   error(''); setBusy(true); $('convert').textContent = 'Uploading folder…';
   saveResult('');
-  $('fix-panel').hidden = true; clearTimeout(fixTimer);
+  $('fix-panel').hidden = true; clearTimeout(fixTimer); renderSelection();
   $('progress-panel').hidden = false; $('downloads').hidden = true; $('review-note').hidden = true; $('cancel').hidden = true;
   $('progress-elapsed').hidden = true;
   $('processing-log').open = true;
@@ -242,46 +242,91 @@ $('cancel').onclick = async () => { if (!jobId) return; $('cancel').disabled = t
 // ---------------------------------------------------------------- compare, dictionary and fixes
 const PAGE = 100;
 const places = {names:'Names', address:'Address'};
-const reach = {all:'Every voter', safe:'Every voter, unless their MDB record disagrees', mdb:'Only voters whose MDB record has this spelling'};
-const tabHelp = {
-  converter: 'The PDF text was read wrongly. Clear mistakes are already ticked.',
-  spelling: 'The MDB spells these words differently. The newer roll may be the correct one, so tick only the words you want to change. Each one changes only voters whose own MDB record has that spelling.',
-};
-let suggestions = [], selected = new Set(), tab = 'converter', shownSuggestions = PAGE;
+const reach = {all:'Every voter', safe:'Every voter, unless their MDB record disagrees', edited:'Every voter, unless their MDB record has the wrong word'};
+let suggestions = [], selected = new Set(), shownSuggestions = PAGE;
 let dictionary = [], dictionaryRevision = '', shownDictionary = PAGE;
 let fix = {state:'none'}, fixJob = null, fixTimer = null;
 const matches = (item, text) => !text || item.wrong.includes(text) || item.correct.includes(text);
 const typed = id => $(id).value.trim().normalize('NFC');
+// The form the server saves: no invisible joiners or extra spaces.
+const plain = text => spaced(text.replace(/[\u200b-\u200f\ufeff]/g, '')).normalize('NFC');
+const fixing = () => ['queued','running'].includes(fix.state);
 function cells(row, values) { for (const value of values) row.insertCell().append(value); }
 function emptyRow(body, columns, text) { const cell = body.insertRow().insertCell(); cell.colSpan = columns; cell.className = 'empty-state'; cell.textContent = text; }
 
-function listedSuggestions() { return suggestions.filter(item => item.kind === tab && matches(item, typed('suggestion-search'))); }
+// Edits are saved one after another, and Apply changes waits for the last one.
+let edits = Promise.resolve(true), unsaved = 0;
+function wordInput(value, label, save) {
+  const input = document.createElement('input');
+  input.className = 'text-input word-input'; input.value = value; input.maxLength = 200; input.autocomplete = 'off'; input.spellcheck = false;
+  input.setAttribute('aria-label', label);
+  input.onkeydown = event => {
+    if (event.isComposing) return;
+    if (event.key === 'Escape') input.value = value;
+    if (event.key === 'Enter' || event.key === 'Escape') input.blur();
+  };
+  input.onchange = () => {
+    const wanted = plain(input.value);
+    if (wanted === value) { input.value = value; return; }
+    if (!unsaved) edits = Promise.resolve(true);  // forget an earlier edit that was refused
+    unsaved += 1;
+    edits = edits.then(async ok => {
+      const saved = await save(wanted);
+      if (saved) value = wanted;
+      input.value = value;
+      unsaved -= 1;
+      return ok && saved;
+    });
+  };
+  return input;
+}
+// Only the other table is drawn again, so that typing in the next box is not interrupted.
+async function saveEdit(path, body, message, place, redraw) {
+  try {
+    const data = await localRequest(path, 'POST', body);
+    dictionary = data.entries; dictionaryRevision = data.revision;
+    $('dictionary-count').textContent = dictionary.length.toLocaleString();
+    redraw(); renderFix(); saveResult(message, false, place);
+    return data;
+  } catch (err) { saveResult(err.message, true, place); return null; }
+}
+const savedWords = () => new Map(dictionary.map(item => [item.id, item]));
+function listedSuggestions() { return suggestions.filter(item => matches(item, typed('suggestion-search'))); }
 function renderSelection() {
-  const saved = new Set(dictionary.map(item => item.id));
-  const listed = listedSuggestions().filter(item => !saved.has(item.id));
+  const saved = savedWords(), listed = listedSuggestions().filter(item => !saved.has(item.id));
   const chosen = listed.filter(item => selected.has(item.id)).length;
   $('select-all').checked = chosen > 0 && chosen === listed.length;
   $('select-all').indeterminate = chosen > 0 && chosen < listed.length;
   $('select-all').disabled = !listed.length;
-  $('add-selected').textContent = selected.size ? `Add ${selected.size.toLocaleString()} ${selected.size === 1 ? 'word' : 'words'} and apply` : 'Add and apply';
-  $('add-selected').disabled = !selected.size || ['queued','running'].includes(fix.state);
+  const words = [selected.size && `${selected.size.toLocaleString()} ticked`, dictionary.length && `${dictionary.length.toLocaleString()} in the dictionary`].filter(Boolean);
+  const ready = !$('fix-panel').hidden;
+  document.querySelectorAll('.apply-changes').forEach(button => { button.disabled = fixing(); button.hidden = !ready; });
+  document.querySelectorAll('.apply-note').forEach(note => {
+    note.textContent = !ready ? '' : words.length ? `Words to correct: ${words.join(' + ')}` : 'No words to correct. This only adds the English address and section.';
+  });
 }
 function renderSuggestions() {
-  for (const kind of ['converter', 'spelling']) {
-    $(`count-${kind}`).textContent = suggestions.filter(item => item.kind === kind).length.toLocaleString();
-    $(`tab-${kind}`).setAttribute('aria-pressed', kind === tab);
-  }
-  $('tab-help').textContent = tabHelp[tab];
-  const saved = new Set(dictionary.map(item => item.id));
-  const listed = listedSuggestions(), body = $('suggestion-list'); body.replaceChildren();
-  if (!listed.length) emptyRow(body, 6, typed('suggestion-search') ? 'No word matches your search.' : 'Nothing found here.');
+  $('suggestion-count').textContent = suggestions.length.toLocaleString();
+  const saved = savedWords(), listed = listedSuggestions(), body = $('suggestion-list'); body.replaceChildren();
+  if (!listed.length) emptyRow(body, 6, typed('suggestion-search') ? 'No word matches your search.' : 'No conversion mistakes found.');
   for (const item of listed.slice(0, shownSuggestions)) {
-    const box = document.createElement('input'); box.type = 'checkbox';
-    box.checked = saved.has(item.id) || selected.has(item.id); box.disabled = saved.has(item.id);
+    const box = document.createElement('input'), status = document.createElement('span'); box.type = 'checkbox';
+    const show = entry => { box.checked = Boolean(entry) || selected.has(item.id); box.disabled = Boolean(entry); status.textContent = entry ? 'In dictionary' : item.reason; };
+    show(saved.get(item.id));
     box.setAttribute('aria-label', `Select ${item.wrong}`);
     box.onchange = () => { selected[box.checked ? 'add' : 'delete'](item.id); renderSelection(); };
+    const correct = wordInput((saved.get(item.id) || item).correct, `Correct word for ${item.wrong}`, async word => {
+      const entry = savedWords().get(item.id), {scope, wrong, reason} = item;
+      selected.delete(item.id);
+      const data = entry
+        ? await saveEdit('/api/dictionary/update', {id:entry.id, wrong, correct:word}, `Saved: ${wrong} → ${word}`, 'suggestion-message', renderDictionary)
+        : await saveEdit('/api/dictionary/add', {entries:[{scope, wrong, correct:word, where:'edited', reason}]}, `Saved in the dictionary: ${wrong} → ${word}`, 'suggestion-message', renderDictionary);
+      if (!data && !entry && box.checked) selected.add(item.id);
+      show(savedWords().get(item.id)); renderSelection();
+      return Boolean(data);
+    });
     const row = body.insertRow();
-    cells(row, [box, item.wrong, item.correct, places[item.scope], saved.has(item.id) ? 'In dictionary' : item.reason, item.affected.toLocaleString()]);
+    cells(row, [box, item.wrong, correct, places[item.scope], status, item.affected.toLocaleString()]);
     if (item.also_in_mdb) {
       const note = document.createElement('div'); note.className = 'count-detail';
       note.textContent = `The MDB also has the first spelling for ${item.also_in_mdb.toLocaleString()} other voters. They stay unchanged.`;
@@ -301,10 +346,18 @@ function renderDictionary() {
   const body = $('dictionary-list'); body.replaceChildren();
   if (!listed.length) emptyRow(body, 5, dictionary.length ? 'No word matches your search.' : 'No corrections yet. Compare with an MDB, or add a word above.');
   for (const item of listed.slice(0, shownDictionary)) {
+    let entry = item;
+    const reached = document.createElement('span'); reached.textContent = reach[item.where];
+    const editor = (field, label) => wordInput(item[field], label, async word => {
+      const change = {id:entry.id, wrong:entry.wrong, correct:entry.correct, [field]:word};
+      const data = await saveEdit('/api/dictionary/update', change, `Saved: ${change.wrong} → ${change.correct}`, 'dictionary-message', renderSuggestions);
+      if (data) { entry = data.entry; reached.textContent = reach[entry.where]; }
+      return Boolean(data);
+    });
     const remove = document.createElement('button'); remove.type = 'button'; remove.className = 'text-button'; remove.textContent = 'Delete';
     remove.setAttribute('aria-label', `Delete ${item.wrong}`);
-    remove.onclick = () => changeDictionary('delete', {ids:[item.id]}, `Deleted: ${item.wrong}`);
-    cells(body.insertRow(), [item.wrong, item.correct, places[item.scope], reach[item.where], remove]);
+    remove.onclick = () => changeDictionary('delete', {ids:[entry.id]}, `Deleted: ${entry.wrong}`);
+    cells(body.insertRow(), [editor('wrong', `Wrong word ${item.wrong}`), editor('correct', `Correct word for ${item.wrong}`), places[item.scope], reached, remove]);
   }
   $('more-dictionary').hidden = listed.length <= shownDictionary;
   $('more-dictionary').textContent = `Show more (${(listed.length - shownDictionary).toLocaleString()} left)`;
@@ -320,9 +373,8 @@ async function changeDictionary(action, body, message) {
 }
 
 function renderFix() {
-  const active = ['queued','running'].includes(fix.state);
+  const active = fixing();
   $('compare').disabled = active;
-  $('apply-fixes').disabled = active || !dictionary.length;
   $('fix-message').textContent = fix.message || '';
   $('fix-message').classList.toggle('failed', fix.state === 'failed');
   $('fix-downloads').hidden = active || !fix.fixed_ready;
@@ -346,12 +398,14 @@ async function loadSuggestions() {
   if (job !== jobId) return;
   const saved = new Set(dictionary.map(item => item.id));
   suggestions = data.suggestions;
-  selected = new Set(suggestions.filter(item => item.recommended && !saved.has(item.id)).map(item => item.id));
+  // Tick clear mistakes once, after a comparison. Later, a word that is not in the dictionary was left out on purpose.
+  const applied = fix.applied && fix.applied.finished_at > (fix.compared?.finished_at || 0);
+  selected = new Set(suggestions.filter(item => item.recommended && !applied && !saved.has(item.id)).map(item => item.id));
   shownSuggestions = PAGE; renderSuggestions();
 }
 async function pollFix() {
   clearTimeout(fixTimer);
-  const job = jobId, wasComparing = ['queued','running'].includes(fix.state) && fix.task === 'compare';
+  const job = jobId, wasComparing = fixing() && fix.task === 'compare';
   try {
     const latest = await localRequest(`/api/jobs/${job}/fix`, 'GET');
     if (job !== jobId) return;
@@ -359,13 +413,17 @@ async function pollFix() {
     if (wasComparing && fix.state === 'done') await loadSuggestions();
     renderFix();
   } catch (err) { $('fix-message').textContent = err.message; }
-  if (['queued','running'].includes(fix.state)) fixTimer = setTimeout(pollFix, 1000);
+  if (fixing()) fixTimer = setTimeout(pollFix, 1000);
 }
 async function openFix() {
   $('fix-panel').hidden = false;
   if (fixJob === jobId) return;
-  fixJob = jobId; fix = {state:'none'}; suggestions = []; selected.clear(); saveResult('', false, 'fix-save-result');
-  try { showDictionary(await localRequest('/api/dictionary', 'GET')); await loadSuggestions(); }
+  fixJob = jobId; fix = {state:'none'}; suggestions = []; selected.clear(); saveResult('', false, 'fix-save-result'); saveResult('', false, 'suggestion-message');
+  try {
+    showDictionary(await localRequest('/api/dictionary', 'GET'));
+    fix = await localRequest(`/api/jobs/${jobId}/fix`, 'GET');
+    await loadSuggestions();
+  }
   catch (err) { saveResult(err.message, true, 'dictionary-message'); }
   pollFix();
 }
@@ -381,19 +439,23 @@ $('compare').onclick = async () => {
     if (path) await startFix(`/api/jobs/${jobId}/compare`, {path}); else renderFix();
   } catch (err) { fix = {...fix, state:'failed', message:err.message}; renderFix(); }
 };
-$('apply-fixes').onclick = () => startFix(`/api/jobs/${jobId}/apply`);
-$('add-selected').onclick = async () => {
+async function applyChanges() {
+  // Clicking the button straight after typing must include that edit.
+  if (unsaved && !await edits || fixing()) return;
+  document.querySelectorAll('.apply-changes').forEach(button => button.disabled = true);
+  $('fix-panel').scrollIntoView();
   const entries = suggestions.filter(item => selected.has(item.id)).map(({scope, wrong, correct, where, reason}) => ({scope, wrong, correct, where, reason}));
-  $('add-selected').disabled = true;
-  if (await changeDictionary('add', {entries}, `Added ${entries.length.toLocaleString()} ${entries.length === 1 ? 'word' : 'words'}.`)) startFix(`/api/jobs/${jobId}/apply`);
-  else { fix = {...fix, message:$('dictionary-message').textContent}; renderFix(); }
-};
+  if (entries.length && !await changeDictionary('add', {entries}, `Added ${entries.length.toLocaleString()} ${entries.length === 1 ? 'word' : 'words'}.`)) {
+    fix = {...fix, message:$('dictionary-message').textContent}; renderFix(); return;
+  }
+  startFix(`/api/jobs/${jobId}/apply`);
+}
+document.querySelectorAll('.apply-changes').forEach(button => button.onclick = applyChanges);
 $('select-all').onchange = event => {
-  const saved = new Set(dictionary.map(item => item.id));
+  const saved = savedWords();
   for (const item of listedSuggestions()) if (!saved.has(item.id)) selected[event.target.checked ? 'add' : 'delete'](item.id);
   renderSuggestions();
 };
-for (const kind of ['converter', 'spelling']) $(`tab-${kind}`).onclick = () => { tab = kind; shownSuggestions = PAGE; renderSuggestions(); };
 $('suggestion-search').oninput = () => { shownSuggestions = PAGE; renderSuggestions(); };
 $('more-suggestions').onclick = () => { shownSuggestions += PAGE; renderSuggestions(); };
 $('dictionary-search').oninput = () => { shownDictionary = PAGE; renderDictionary(); };
