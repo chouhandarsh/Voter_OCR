@@ -1,3 +1,6 @@
 fastapi>=0.115,<1
 uvicorn>=0.30,<1
 python-multipart>=0.0.20,<1
+# Comparing with MDB files. MDB also needs the 64-bit Microsoft Access Database Engine.
+pyodbc>=5.1,<6
+python-calamine>=0.3,<1

@@ -7,7 +7,7 @@ try {
     $health = Invoke-RestMethod 'http://127.0.0.1:8765/api/health' -TimeoutSec 2
     if ($health.app -eq 'Chunavwala Converter') { Start-Process 'http://127.0.0.1:8765'; exit 0 }
 } catch { }
-& $pythonCommand -c "import fastapi, uvicorn, multipart"
+& $pythonCommand -c "import fastapi, uvicorn, multipart, pyodbc, python_calamine"
 if ($LASTEXITCODE -ne 0) {
     Write-Host 'Installing the local interface dependencies...'
     & $pythonCommand -m pip install -r (Join-Path $PSScriptRoot 'requirements-web.txt')

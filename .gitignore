@@ -7,3 +7,4 @@ tmp/
 outputs/
 *.writing.xlsx
 *.settings.xlsx
+dictionary/

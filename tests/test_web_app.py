@@ -53,6 +53,80 @@ class AppTests(unittest.TestCase):
         self.assertEqual(response.status_code,200)
         self.assertEqual(self.client.get(f'/api/jobs/{job}').json()['state'],'cancelled')
 
+    def test_save_to_selected_folder(self):
+        headers = {'X-Chunavwala': '1'}
+        job = self.post(data={'mode':'direct'}, files={'files':('a.pdf',b'%PDF-1.7')}).json()['job_id']
+        url = f'/api/jobs/{job}/save/excel'
+        self.assertEqual(self.client.post(url).status_code, 403)
+        self.assertEqual(self.client.post(url, headers=headers).status_code, 404)
+        status_path = self.root / job / 'status.json'
+        status = json.loads(status_path.read_text(encoding='utf-8'))
+        status['downloads'] = {'excel': 'Chunavwala_Combined.xlsx'}
+        server.save_json(status_path, status)
+        (self.root / job / 'Chunavwala_Combined.xlsx').write_bytes(b'workbook')
+        self.assertEqual(self.client.post(url, headers=headers).status_code, 400)
+        chosen = self.root / 'मतदाता'
+        chosen.mkdir()
+        def choose(answer):
+            result = server.subprocess.CompletedProcess([], 0, stdout=json.dumps(answer))
+            with patch.object(server.subprocess, 'run', return_value=result):
+                return self.client.post('/api/save-folder/choose', headers=headers).json()['folder']
+        self.assertEqual(choose(chosen.as_posix()), str(chosen))
+        self.assertEqual(choose(''), str(chosen))  # Cancelling keeps the earlier choice.
+        self.assertEqual(self.client.get('/api/save-folder').json()['folder'], str(chosen))
+        for name in ['Chunavwala_Combined.xlsx', 'Chunavwala_Combined (1).xlsx']:
+            self.assertEqual(self.client.post(url, headers=headers).json()['path'], str(chosen / name))
+            self.assertEqual((chosen / name).read_bytes(), b'workbook')
+        for path in chosen.iterdir():
+            path.unlink()
+        chosen.rmdir()
+        self.assertEqual(self.client.post(url, headers=headers).status_code, 400)
+        self.client.post('/api/save-folder/clear', headers=headers)
+        self.assertEqual(self.client.get('/api/save-folder').json()['folder'], '')
+
+    def test_named_conversion(self):
+        headers = {'X-Chunavwala': '1'}
+        def convert(name):
+            return self.post(data={'mode': 'direct', 'name': name}, files={'files': ('a.pdf', b'%PDF-1.7')})
+        for wrong in ['a/b', '..', 'what?', 'CON', 'nul.txt', 'x' * 81]:
+            self.assertEqual(convert(wrong).status_code, 400, wrong)
+        self.assertEqual(list(self.root.iterdir()), [])
+        first, second = convert('  बस्ती  310 ').json()['job_id'], convert('बस्ती 310').json()['job_id']
+        folder = self.root / 'बस्ती 310'
+        self.assertEqual(server.job_folder(first), folder)
+        self.assertEqual(server.job_folder(second), self.root / 'बस्ती 310 (1)')
+        self.assertEqual(self.client.get(f'/api/jobs/{first}').json()['name'], 'बस्ती 310')
+
+        def rename(job, name):
+            return self.client.post(f'/api/jobs/{job}/name', headers=headers, json={'name': name})
+        self.assertEqual(Path(rename(first, 'AC 310').json()['output_folder']), folder)  # still queued, so it stays
+        status = json.loads((folder / 'status.json').read_text(encoding='utf-8'))
+        status.update(state='completed', downloads={'excel': 'Chunavwala_Combined.xlsx'})
+        server.save_json(folder / 'status.json', status)
+        (folder / 'Chunavwala_Combined.xlsx').write_bytes(b'workbook')
+        self.assertEqual(rename(first, 'bad:name').status_code, 400)
+        self.assertEqual(rename(first, ' ').status_code, 400)
+        moved = self.root / 'AC 310 Basti'
+        self.assertEqual(Path(rename(first, 'AC 310 Basti').json()['output_folder']), moved)
+        self.assertFalse(folder.exists())
+        self.assertEqual(self.client.get(f'/api/jobs/{first}').json()['output_folder'], str(moved))
+        response = self.client.get(f'/api/jobs/{first}/download/excel')
+        self.assertIn('AC%20310%20Basti.xlsx', response.headers['content-disposition'].replace('AC 310 Basti.xlsx', 'AC%20310%20Basti.xlsx'))
+        chosen = self.root / 'chosen'
+        chosen.mkdir()
+        with patch.object(server, 'saved_folder', return_value=str(chosen)):
+            for name in ['AC 310 Basti.xlsx', 'AC 310 Basti (1).xlsx']:
+                reply = self.client.post(f'/api/jobs/{first}/save/excel', headers=headers)
+                self.assertEqual(reply.json()['path'], str(chosen / 'AC 310 Basti' / name))
+
+    def test_name_can_be_added_to_an_earlier_conversion(self):
+        job = self.post(data={'mode': 'direct'}, files={'files': ('a.pdf', b'%PDF-1.7')}).json()['job_id']
+        path = self.root / job / 'status.json'
+        server.save_json(path, {**json.loads(path.read_text(encoding='utf-8')), 'state': 'completed'})
+        reply = self.client.post(f'/api/jobs/{job}/name', headers={'X-Chunavwala': '1'}, json={'name': 'पुराना'})
+        self.assertEqual(Path(reply.json()['output_folder']), self.root / 'पुराना')
+        self.assertEqual(self.client.get(f'/api/jobs/{job}').json()['name'], 'पुराना')
+
     def test_ocr_failure_never_exports_direct_text(self):
         response = self.post(data={'mode':'ocr'},files={'files':('a.pdf',b'%PDF-1.7\nbroken')})
         folder = self.root/response.json()['job_id']

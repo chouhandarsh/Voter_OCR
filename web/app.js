@@ -7,7 +7,7 @@ function setBusy(value) {
   $('convert').disabled = value || !files.length;
   $('choose-folder').disabled = value;
   $('clear').disabled = value;
-  document.querySelectorAll('input').forEach(input => input.disabled = value);
+  document.querySelectorAll('.configuration input').forEach(input => input.disabled = value);
 }
 const reasonLabels = {
   missing_epic_ids: 'Some voter IDs are blank.',
@@ -45,6 +45,22 @@ function renderFiles(items, processing = false) {
   });
   if (items.length > 300) { const row = body.insertRow(); const cell = row.insertCell(); cell.colSpan = 3; cell.textContent = `Showing 300 of ${items.length} PDFs${processing ? ', with reported issues first' : ''}.`; }
 }
+// The same rules as the server, checked before a large folder is copied.
+function nameProblem(name) {
+  if (/[<>:"/\\|?*\x00-\x1f]/.test(name)) return 'The name cannot contain any of these: < > : " / \\ | ? *';
+  if (name.endsWith('.')) return 'The name cannot end with a dot.';
+  return '';
+}
+const spaced = value => value.trim().replace(/\s+/g, ' ');
+let nameTyped = false, pickedFolder = '';
+const chosenName = () => spaced($('job-name-input').value) || pickedFolder;
+function showName() {
+  const name = chosenName(), problem = nameProblem(name);
+  $('job-name-help').textContent = problem || 'Your folder and Excel file get this name.';
+  $('job-name-help').classList.toggle('failed', Boolean(problem));
+  $('summary-output').textContent = name && !problem ? name + '.xlsx' : '.xlsx';
+}
+$('job-name-input').oninput = () => { nameTyped = Boolean(spaced($('job-name-input').value)); showName(); };
 $('choose-folder').onclick = () => $('folder-input').click();
 $('folder-input').onchange = event => {
   files = Array.from(event.target.files).filter(file => file.name.toLowerCase().endsWith('.pdf')).sort((a,b) => (a.webkitRelativePath || a.name).localeCompare(b.webkitRelativePath || b.name, undefined, {numeric:true}));
@@ -52,6 +68,9 @@ $('folder-input').onchange = event => {
   $('folder-title').textContent = files.length ? (files[0].webkitRelativePath.split('/')[0] || 'Folder selected') : 'Start with a folder of PDFs';
   $('folder-description').textContent = files.length ? `${files.length.toLocaleString()} PDF files ready for conversion.` : 'Choose a folder from your computer. We’ll find the PDFs inside.';
   $('choose-folder').textContent = files.length ? 'Change folder' : 'Choose folder';
+  pickedFolder = files.length ? spaced((files[0].webkitRelativePath.split('/')[0] || '').slice(0, 80)) : '';
+  if (!nameTyped) $('job-name-input').value = pickedFolder;
+  showName();
   $('summary-count').textContent = files.length.toLocaleString();
   $('summary-size').textContent = files.length ? size(files.reduce((total,file) => total + file.size, 0)) : '—';
   $('clear').hidden = !files.length; $('convert').disabled = !files.length;
@@ -111,9 +130,12 @@ function displayStatus(data) {
     link.href = `/api/jobs/${jobId}/download/${kind}`;
   }
   $('download-log').href = `/api/jobs/${jobId}/download/log`;
+  if (renaming === null && document.activeElement !== $('save-name')) $('save-name').value = data.name || '';
+  savedName = data.name || ''; showSaveHelp();
   $('saved-path').textContent = $('downloads').hidden ? '' : 'Saved on this computer: ' + data.output_folder;
   displayLog(data.log?.trimEnd() || data.message || 'Waiting for processing to start…', Boolean(data.log));
   renderFiles(data.files, true);
+  if (terminal && data.downloads?.excel) openFix(); else $('fix-panel').hidden = true;
   if (terminal) { clearInterval(polling); polling = null; setBusy(false); $('convert').textContent = 'Convert folder'; }
 }
 async function poll() {
@@ -124,25 +146,271 @@ $('convert').onclick = () => {
   if (busy || !files.length) return;
   if (files.length > 2000) { error('Choose a folder with 2,000 PDFs or fewer.'); return; }
   if (files.reduce((sum,file) => sum + file.size,0) > 4 * 1024 ** 3) { error('This folder exceeds 4 GB. Choose a smaller batch.'); return; }
+  if (nameProblem(chosenName())) { error(nameProblem(chosenName())); $('job-name-input').focus(); return; }
   error(''); setBusy(true); $('convert').textContent = 'Uploading folder…';
+  saveResult('');
+  $('fix-panel').hidden = true; clearTimeout(fixTimer);
   $('progress-panel').hidden = false; $('downloads').hidden = true; $('review-note').hidden = true; $('cancel').hidden = true;
   $('progress-elapsed').hidden = true;
   $('processing-log').open = true;
   displayLog('Waiting for the folder import to finish…', false);
   $('job-title').textContent = 'Importing your folder'; $('job-message').textContent = 'Copying selected PDFs into the local workspace.';
   const form = new FormData(); form.append('mode', document.querySelector('input[name=mode]:checked').value); form.append('english', $('english').checked ? 'transliterate' : 'blank');
+  form.append('name', chosenName());
   files.forEach(file => form.append('files', file, file.webkitRelativePath || file.name));
   if ($('template').files[0]) form.append('template', $('template').files[0]);
   const request = new XMLHttpRequest(); request.open('POST','/api/jobs'); request.setRequestHeader('X-Chunavwala','1');
   request.upload.onprogress = event => { if (event.lengthComputable) { $('progress-fill').style.width = (event.loaded/event.total*100) + '%'; $('job-message').textContent = `Importing ${Math.round(event.loaded/event.total*100)}% — files stay on this computer.`; }};
   request.onload = () => {
     if (request.status < 200 || request.status >= 300) { let message = 'Upload failed.'; try { const data = JSON.parse(request.responseText); message = typeof data.detail === 'string' ? data.detail : JSON.stringify(data.detail); } catch {} error(message); setBusy(false); $('convert').textContent = 'Convert folder'; return; }
+    nameTyped = false;  // The next folder starts with its own name.
     jobId = JSON.parse(request.responseText).job_id; localStorage.setItem('chunavwala-job',jobId); $('convert').textContent = 'Converting…';
     poll(); polling = setInterval(poll,1500);
   };
   request.onerror = () => { error('The local server is not reachable. Run start_chunavwala.ps1 and try again.'); setBusy(false); $('convert').textContent = 'Convert folder'; };
   request.send(form);
 };
+let saveFolder = '', savedName = '', renaming = null;
+function showSaveHelp(problem = '') {
+  $('save-name-help').textContent = problem || (!savedName ? 'Enter a name for the folder and its files.'
+    : saveFolder ? `Files are saved in a folder named ${savedName}.`
+    : `Files download as ${savedName}.xlsx. To save them in a folder named ${savedName}, use Select folder.`);
+  $('save-name-help').classList.toggle('failed', Boolean(problem));
+}
+async function renameJob() {
+  const name = spaced($('save-name').value), job = jobId;
+  if (name === savedName) { $('save-name').value = savedName; showSaveHelp(); return true; }
+  try {
+    if (!name) throw new Error('Enter a name.');
+    const saved = await localRequest(`/api/jobs/${job}/name`, 'POST', {name});
+    if (job !== jobId) return true;
+    savedName = saved.name; $('save-name').value = saved.name;
+    $('saved-path').textContent = 'Saved on this computer: ' + saved.output_folder;
+    showSaveHelp(); return true;
+  } catch (err) { showSaveHelp(err.message); return false; }
+}
+$('save-name').onchange = () => { renaming = renameJob().finally(() => { renaming = null; }); };
+$('save-name').onkeydown = event => { if (event.key === 'Enter') $('save-name').blur(); };
+function saveResult(message, failed = false, place = 'save-result') {
+  $(place).textContent = message;
+  $(place).hidden = !message;
+  $(place).classList.toggle('failed', failed);
+}
+function displaySaveFolder(folder) {
+  saveFolder = folder;
+  $('save-folder').textContent = folder || 'Browser downloads folder';
+  $('choose-save-folder').textContent = folder ? 'Change folder' : 'Select folder';
+  $('clear-save-folder').hidden = !folder;
+  showSaveHelp();
+}
+async function localRequest(path, method = 'POST', body = null) {
+  const headers = {'X-Chunavwala':'1', ...(body && {'Content-Type':'application/json'})};
+  const response = await fetch(path, {method, headers, body: body && JSON.stringify(body)});
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(typeof data.detail === 'string' ? data.detail : 'The local app could not complete this request.');
+  return data;
+}
+$('choose-save-folder').onclick = async () => {
+  $('choose-save-folder').disabled = true; saveResult('Choose a folder in the window that opened.');
+  try { displaySaveFolder((await localRequest('/api/save-folder/choose')).folder); saveResult(''); }
+  catch (err) { saveResult(err.message, true); }
+  finally { $('choose-save-folder').disabled = false; }
+};
+$('clear-save-folder').onclick = async () => {
+  try { displaySaveFolder((await localRequest('/api/save-folder/clear')).folder); saveResult(''); }
+  catch (err) { saveResult(err.message, true); }
+};
+for (const kind of ['excel', 'report', 'issues', 'fixed', 'changes']) {
+  const place = ['fixed', 'changes'].includes(kind) ? 'fix-save-result' : 'save-result';
+  let saving = false;
+  $(`download-${kind}`).onclick = async event => {
+    const link = event.currentTarget.href, pending = renaming;
+    if (!saveFolder && !pending) return;
+    event.preventDefault();
+    // Clicking a download straight after typing a name must use the new name.
+    if (pending && !await pending) return;
+    if (!saveFolder) { location.href = link; return; }
+    if (saving) return;
+    saving = true; saveResult('Saving…', false, place);
+    try { saveResult('Saved: ' + (await localRequest(`/api/jobs/${jobId}/save/${kind}`)).path, false, place); }
+    catch (err) { saveResult(err.message, true, place); }
+    finally { saving = false; }
+  };
+}
+localRequest('/api/save-folder', 'GET').then(data => displaySaveFolder(data.folder)).catch(() => {});
 $('cancel').onclick = async () => { if (!jobId) return; $('cancel').disabled = true; try { await fetch(`/api/jobs/${jobId}/cancel`,{method:'POST',headers:{'X-Chunavwala':'1'}}); await poll(); } finally { $('cancel').disabled = false; } };
+// ---------------------------------------------------------------- compare, dictionary and fixes
+const PAGE = 100;
+const places = {names:'Names', address:'Address'};
+const reach = {all:'Every voter', safe:'Every voter, unless their MDB record disagrees', mdb:'Only voters whose MDB record has this spelling'};
+const tabHelp = {
+  converter: 'The PDF text was read wrongly. Clear mistakes are already ticked.',
+  spelling: 'The MDB spells these words differently. The newer roll may be the correct one, so tick only the words you want to change. Each one changes only voters whose own MDB record has that spelling.',
+};
+let suggestions = [], selected = new Set(), tab = 'converter', shownSuggestions = PAGE;
+let dictionary = [], dictionaryRevision = '', shownDictionary = PAGE;
+let fix = {state:'none'}, fixJob = null, fixTimer = null;
+const matches = (item, text) => !text || item.wrong.includes(text) || item.correct.includes(text);
+const typed = id => $(id).value.trim().normalize('NFC');
+function cells(row, values) { for (const value of values) row.insertCell().append(value); }
+function emptyRow(body, columns, text) { const cell = body.insertRow().insertCell(); cell.colSpan = columns; cell.className = 'empty-state'; cell.textContent = text; }
+
+function listedSuggestions() { return suggestions.filter(item => item.kind === tab && matches(item, typed('suggestion-search'))); }
+function renderSelection() {
+  const saved = new Set(dictionary.map(item => item.id));
+  const listed = listedSuggestions().filter(item => !saved.has(item.id));
+  const chosen = listed.filter(item => selected.has(item.id)).length;
+  $('select-all').checked = chosen > 0 && chosen === listed.length;
+  $('select-all').indeterminate = chosen > 0 && chosen < listed.length;
+  $('select-all').disabled = !listed.length;
+  $('add-selected').textContent = selected.size ? `Add ${selected.size.toLocaleString()} ${selected.size === 1 ? 'word' : 'words'} and apply` : 'Add and apply';
+  $('add-selected').disabled = !selected.size || ['queued','running'].includes(fix.state);
+}
+function renderSuggestions() {
+  for (const kind of ['converter', 'spelling']) {
+    $(`count-${kind}`).textContent = suggestions.filter(item => item.kind === kind).length.toLocaleString();
+    $(`tab-${kind}`).setAttribute('aria-pressed', kind === tab);
+  }
+  $('tab-help').textContent = tabHelp[tab];
+  const saved = new Set(dictionary.map(item => item.id));
+  const listed = listedSuggestions(), body = $('suggestion-list'); body.replaceChildren();
+  if (!listed.length) emptyRow(body, 6, typed('suggestion-search') ? 'No word matches your search.' : 'Nothing found here.');
+  for (const item of listed.slice(0, shownSuggestions)) {
+    const box = document.createElement('input'); box.type = 'checkbox';
+    box.checked = saved.has(item.id) || selected.has(item.id); box.disabled = saved.has(item.id);
+    box.setAttribute('aria-label', `Select ${item.wrong}`);
+    box.onchange = () => { selected[box.checked ? 'add' : 'delete'](item.id); renderSelection(); };
+    const row = body.insertRow();
+    cells(row, [box, item.wrong, item.correct, places[item.scope], saved.has(item.id) ? 'In dictionary' : item.reason, item.affected.toLocaleString()]);
+    if (item.also_in_mdb) {
+      const note = document.createElement('div'); note.className = 'count-detail';
+      note.textContent = `The MDB also has the first spelling for ${item.also_in_mdb.toLocaleString()} other voters. They stay unchanged.`;
+      row.cells[4].append(note);
+    }
+  }
+  $('more-suggestions').hidden = listed.length <= shownSuggestions;
+  $('more-suggestions').textContent = `Show more (${(listed.length - shownSuggestions).toLocaleString()} left)`;
+  renderSelection();
+}
+function renderDictionary() {
+  const search = typed('dictionary-search'), listed = dictionary.filter(item => matches(item, search));
+  $('dictionary-count').textContent = dictionary.length.toLocaleString();
+  $('dictionary-search').hidden = !dictionary.length;
+  $('delete-shown').hidden = !listed.length;
+  $('delete-shown').textContent = search ? `Delete ${listed.length.toLocaleString()} found` : 'Delete all';
+  const body = $('dictionary-list'); body.replaceChildren();
+  if (!listed.length) emptyRow(body, 5, dictionary.length ? 'No word matches your search.' : 'No corrections yet. Compare with an MDB, or add a word above.');
+  for (const item of listed.slice(0, shownDictionary)) {
+    const remove = document.createElement('button'); remove.type = 'button'; remove.className = 'text-button'; remove.textContent = 'Delete';
+    remove.setAttribute('aria-label', `Delete ${item.wrong}`);
+    remove.onclick = () => changeDictionary('delete', {ids:[item.id]}, `Deleted: ${item.wrong}`);
+    cells(body.insertRow(), [item.wrong, item.correct, places[item.scope], reach[item.where], remove]);
+  }
+  $('more-dictionary').hidden = listed.length <= shownDictionary;
+  $('more-dictionary').textContent = `Show more (${(listed.length - shownDictionary).toLocaleString()} left)`;
+}
+function showDictionary(data) {
+  dictionary = data.entries; dictionaryRevision = data.revision;
+  for (const item of dictionary) selected.delete(item.id);
+  renderDictionary(); renderSuggestions(); renderFix();
+}
+async function changeDictionary(action, body, message) {
+  try { showDictionary(await localRequest(`/api/dictionary/${action}`, 'POST', body)); saveResult(message, false, 'dictionary-message'); return true; }
+  catch (err) { saveResult(err.message, true, 'dictionary-message'); return false; }
+}
+
+function renderFix() {
+  const active = ['queued','running'].includes(fix.state);
+  $('compare').disabled = active;
+  $('apply-fixes').disabled = active || !dictionary.length;
+  $('fix-message').textContent = fix.message || '';
+  $('fix-message').classList.toggle('failed', fix.state === 'failed');
+  $('fix-downloads').hidden = active || !fix.fixed_ready;
+  $('fix-stale').hidden = active || !fix.applied || fix.applied.revision === dictionaryRevision;
+  for (const kind of ['fixed', 'changes']) $(`download-${kind}`).href = `/api/jobs/${jobId}/download/${kind}`;
+  $('download-excel').textContent = fix.fixed_ready ? 'Download original Excel' : 'Download Excel';
+  $('compare-results').hidden = !fix.compared;
+  if (fix.compared) {
+    const counts = fix.compared.counts, list = $('compare-counts'); list.replaceChildren();
+    for (const [label, value] of [['MDB file', fix.compared.mdb.split(/[\\/]/).pop()], ['Voters in both', counts.matched],
+      ['Everything matches', counts.all_match], ['Not in the MDB', counts.not_in_mdb], ['Voter ID blank', counts.no_epic], ['House number differs', counts.house_differs]]) {
+      const box = document.createElement('div'), name = document.createElement('dt'), number = document.createElement('dd');
+      name.textContent = label; number.textContent = typeof value === 'string' ? value : (value || 0).toLocaleString();
+      box.append(name, number); list.append(box);
+    }
+  }
+  renderSelection();
+}
+async function loadSuggestions() {
+  const job = jobId, data = await localRequest(`/api/jobs/${job}/suggestions`, 'GET');
+  if (job !== jobId) return;
+  const saved = new Set(dictionary.map(item => item.id));
+  suggestions = data.suggestions;
+  selected = new Set(suggestions.filter(item => item.recommended && !saved.has(item.id)).map(item => item.id));
+  shownSuggestions = PAGE; renderSuggestions();
+}
+async function pollFix() {
+  clearTimeout(fixTimer);
+  const job = jobId, wasComparing = ['queued','running'].includes(fix.state) && fix.task === 'compare';
+  try {
+    const latest = await localRequest(`/api/jobs/${job}/fix`, 'GET');
+    if (job !== jobId) return;
+    fix = latest;
+    if (wasComparing && fix.state === 'done') await loadSuggestions();
+    renderFix();
+  } catch (err) { $('fix-message').textContent = err.message; }
+  if (['queued','running'].includes(fix.state)) fixTimer = setTimeout(pollFix, 1000);
+}
+async function openFix() {
+  $('fix-panel').hidden = false;
+  if (fixJob === jobId) return;
+  fixJob = jobId; fix = {state:'none'}; suggestions = []; selected.clear(); saveResult('', false, 'fix-save-result');
+  try { showDictionary(await localRequest('/api/dictionary', 'GET')); await loadSuggestions(); }
+  catch (err) { saveResult(err.message, true, 'dictionary-message'); }
+  pollFix();
+}
+async function startFix(path, body) {
+  saveResult('', false, 'fix-save-result');
+  try { fix = {...fix, ...await localRequest(path, 'POST', body)}; renderFix(); pollFix(); }
+  catch (err) { fix = {...fix, state:'failed', message:err.message}; renderFix(); }
+}
+$('compare').onclick = async () => {
+  $('compare').disabled = true; $('fix-message').classList.remove('failed'); $('fix-message').textContent = 'Choose the MDB file in the window that opened.';
+  try {
+    const {path} = await localRequest('/api/choose-mdb');
+    if (path) await startFix(`/api/jobs/${jobId}/compare`, {path}); else renderFix();
+  } catch (err) { fix = {...fix, state:'failed', message:err.message}; renderFix(); }
+};
+$('apply-fixes').onclick = () => startFix(`/api/jobs/${jobId}/apply`);
+$('add-selected').onclick = async () => {
+  const entries = suggestions.filter(item => selected.has(item.id)).map(({scope, wrong, correct, where, reason}) => ({scope, wrong, correct, where, reason}));
+  $('add-selected').disabled = true;
+  if (await changeDictionary('add', {entries}, `Added ${entries.length.toLocaleString()} ${entries.length === 1 ? 'word' : 'words'}.`)) startFix(`/api/jobs/${jobId}/apply`);
+  else { fix = {...fix, message:$('dictionary-message').textContent}; renderFix(); }
+};
+$('select-all').onchange = event => {
+  const saved = new Set(dictionary.map(item => item.id));
+  for (const item of listedSuggestions()) if (!saved.has(item.id)) selected[event.target.checked ? 'add' : 'delete'](item.id);
+  renderSuggestions();
+};
+for (const kind of ['converter', 'spelling']) $(`tab-${kind}`).onclick = () => { tab = kind; shownSuggestions = PAGE; renderSuggestions(); };
+$('suggestion-search').oninput = () => { shownSuggestions = PAGE; renderSuggestions(); };
+$('more-suggestions').onclick = () => { shownSuggestions += PAGE; renderSuggestions(); };
+$('dictionary-search').oninput = () => { shownDictionary = PAGE; renderDictionary(); };
+$('more-dictionary').onclick = () => { shownDictionary += PAGE; renderDictionary(); };
+$('delete-shown').onclick = () => {
+  const listed = dictionary.filter(item => matches(item, typed('dictionary-search')));
+  if (confirm(`Delete ${listed.length.toLocaleString()} ${listed.length === 1 ? 'correction' : 'corrections'} from the dictionary?`))
+    changeDictionary('delete', {ids:listed.map(item => item.id)}, `Deleted ${listed.length.toLocaleString()}.`);
+};
+$('dictionary-form').onsubmit = async event => {
+  event.preventDefault();
+  const entry = {scope:$('new-scope').value, wrong:$('new-wrong').value, correct:$('new-correct').value};
+  if (await changeDictionary('add', {entries:[entry]}, `Added: ${entry.wrong} → ${entry.correct}`)) { $('new-wrong').value = ''; $('new-correct').value = ''; $('new-wrong').focus(); }
+};
+localRequest('/api/dictionary', 'GET').then(showDictionary).catch(err => saveResult(err.message, true, 'dictionary-message'));
+// A link such as /?job=<job ID> opens an earlier conversion instead of the latest one.
+const linked = new URLSearchParams(location.search).get('job');
+if (/^[a-f0-9]{32}$/.test(linked || '')) { localStorage.setItem('chunavwala-job', linked); history.replaceState(null, '', '/'); }
 const previous = localStorage.getItem('chunavwala-job');
 if (previous) { jobId = previous; setBusy(true); poll(); polling = setInterval(poll,1500); }

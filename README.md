@@ -23,9 +23,12 @@ the differing counts or a warning if the printed table cannot be read.
 Image-only cover pages have no extractable text. A partial CLI run marks the
 full-roll count check as unchecked.
 
-Files are copied to this computer's `outputs/chunavwala/<job-id>/inputs/` folder.
+Files are copied to this computer's `outputs/chunavwala/<name>/inputs/` folder.
 Outputs are `Chunavwala_Combined.xlsx` and `conversion_report.zip` in the same job
-folder. Download buttons appear when the workbook is ready. The ZIP contains a
+folder. Download buttons appear when the workbook is ready. Use **Select folder**
+beside them to save directly into a folder of your choice. The app remembers it
+for later conversions and numbers repeated filenames instead of overwriting them.
+**Use browser downloads** restores normal downloads. The ZIP contains a
 summary mapping each source PDF to Excel row ranges, per-PDF audits, and review
 CSVs. The interface shows the exact output folder. Keep the app running during
 conversion; refreshing the browser reconnects to the most recent job.
@@ -56,6 +59,49 @@ The interface binds to localhost only and uses your installed Python/GPU pipelin
 It does not publish voter data or upload PDFs to an external service. The launcher
 starts the server in the background and opens your default browser. Initial
 interface dependencies are in `requirements-web.txt`.
+
+### Name of the saved folder
+
+**Save with this name** starts as the name of your PDF folder and can be changed before or
+after the conversion. The folder under `outputs/chunavwala/` gets this name, and downloads
+are named after it, such as `AC 310.xlsx` and `AC 310_fixed.xlsx`. When a save folder is
+selected, the files go into a new folder with this name inside it. If the name is already
+used, a number is added and nothing is overwritten.
+
+### Compare with an MDB and fix wrong words
+
+After a conversion, the **Compare and fix** panel corrects the Excel in four steps:
+
+1. **Compare with MDB**: choose the MDB of the same constituency. Voters are matched by
+   EPIC number. The MDB is opened read-only.
+2. Review the words found. **Converter mistakes** are damaged PDF text (a false space
+   inside a word, repeated letters or signs, र read as ऋ), and clear ones are already ticked.
+   **Different spellings** are never ticked for you, because the newer roll may be right.
+3. **Add and apply** saves the ticked words in the dictionary and builds a fixed Excel.
+4. **Download fixed Excel**, and **Download list of changes** to see every changed cell.
+
+The original Excel is never changed. **Apply dictionary** also works without a comparison,
+so saved corrections can be used on later conversions. Applying always starts from the
+original Excel, so after deleting a word, apply again to undo it.
+
+Only whole words are replaced, never part of a longer word. Each correction has a limit:
+
+| Correction | Voters it can change |
+|---|---|
+| Converter mistake | Every voter, unless the voter's own MDB record disagrees |
+| Different spelling | Only voters whose own MDB record has that spelling |
+| Added by hand | Every voter |
+
+Names, relative names, constituency, booth and section are corrected, and English names are
+made again from the corrected Hindi. House numbers, ages and voter IDs are never replaced.
+
+The **Dictionary** section lists, searches, adds and deletes corrections. It is saved in
+`dictionary/dictionary.json`, outside the job folders and outside Git. Copy that file to
+use the same dictionary on another PC. The state before the last delete is kept beside it
+as `dictionary_before_last_delete.json`.
+
+Reading MDB files needs the free 64-bit Microsoft Access Database Engine 2016
+Redistributable. The launcher installs the Python packages it needs.
 
 This converter reads the supplied ECI PDF and writes a **new Excel workbook with
 the same 18 column names and order** as `AC_S04_151_Merged.xlsx`. The reference
