@@ -9,6 +9,10 @@ cd D:\new_ocr
 powershell -ExecutionPolicy Bypass -File .\start_chunavwala.ps1
 ```
 
+After an update, open **Start Chunavwala.bat** again (or run the command above). It restarts an
+app that is still running the old version, unless a conversion or fix is in progress. The page
+shows a notice until then, because the old version cannot save every edit.
+
 Visit **http://127.0.0.1:8765**. Choose a folder (including subfolders), select
 **Direct** or **OCR**, and click **Convert folder**. The app creates one merged
 workbook with the existing 18 columns. An optional XLSX/CSV template preserves a
@@ -49,6 +53,12 @@ to 2,000 PDFs / 4 GB of uploads; the merged sheet must fit Excel's 1,048,575 dat
 row limit. Memory requirements grow with the merged workbook size. Use smaller
 batches for very large rolls. The PDF layout limits described below still apply.
 
+**Reading speed** applies to Direct mode. **Fast** reads 4 PDFs at once and **Normal** reads
+one at a time; the Excel and reports are the same. If a reading process stops, for example
+because memory ran out, the conversion continues with one PDF at a time. Writing and
+checking the Excel at the end takes the same time in both. The number is `FAST_WORKERS`
+in `chunavwala_worker.py`.
+
 Unreadable PDFs are listed as failed. If other PDFs succeed, a partial workbook
 is available with a visible warning and a report of excluded sources. OCR startup
 failure stops the batch; it never substitutes a direct-text result for OCR.
@@ -66,7 +76,9 @@ interface dependencies are in `requirements-web.txt`.
 after the conversion. The folder under `outputs/chunavwala/` gets this name, and downloads
 are named after it, such as `AC 310.xlsx` and `AC 310_fixed.xlsx`. When a save folder is
 selected, the files go into a new folder with this name inside it. If the name is already
-used, a number is added and nothing is overwritten.
+used, a number is added and nothing is overwritten. While a conversion or fix is running, or
+a file is open in Excel, the folder cannot be renamed; it gets the new name after the next
+step or the next time the app starts.
 
 ### Compare with an MDB and fix wrong words
 

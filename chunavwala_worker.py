@@ -1,6 +1,9 @@
 """One isolated local batch; reuse a single GPU model across all uploaded PDFs."""
+from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
 import csv
 import json
+import os
 from pathlib import Path
 import re
 import sys
@@ -78,11 +81,71 @@ def append_issues(path, source, findings):
     return count, first_reason
 
 
+# PDFs read at the same time in Fast mode. Each one needs its own process and memory.
+FAST_WORKERS = 4
+
+
+def read_pdf(path, english, engine=None, on_page=None):
+    """Read one PDF. In Fast mode this runs in another process, so it reports a failure in its result."""
+    result = {'entries': [], 'issues': {}, 'checks': {}, 'pages_read': 0, 'error': None}
+    processing_page = None
+    try:
+        with pymupdf.open(path) as doc:
+            result['cover'], expected = converter.parse_cover(converter.cover_text(doc[0]))
+            metadata = converter.voter_metadata(result['cover'])
+            args = SimpleNamespace(pdf_pages=len(doc), english=english,
+                no_review_images=True, dpi=400, retry_dpi=600, min_confidence=.92)
+            for page in doc:
+                processing_page = page.number + 1
+                found = converter.process_page(page, metadata, engine, args)
+                result['entries'].extend(found['records'])
+                if found['issues']:
+                    result['issues'][str(processing_page)] = found['issues']
+                result['pages_read'] += 1
+                if on_page:
+                    on_page(processing_page, len(doc), len(result['entries']))
+            processing_page = None
+            result['checks'] = converter.validate(result['entries'], expected, True)
+            if result['issues']:
+                result['checks']['structural_errors'].append('unresolved_page_layout_issues')
+            if not result['entries']:
+                raise ValueError('No voter records found. This layout may need OCR or a layout adjustment.')
+    except Exception as error:
+        result['error'] = str(error) or type(error).__name__
+    result['processing_page'] = processing_page
+    return result
+
+
+class ReadAhead:
+    """Read the next PDFs in several processes, and hand over the results in the order of the files."""
+    def __init__(self, jobs, workers, started):
+        self.jobs, self.workers, self.started = list(jobs), workers, started  # jobs: (index, path, english)
+        # Without this, numpy reserves several hundred MB in every new process for math it never does here.
+        os.environ['OPENBLAS_NUM_THREADS'] = '1'
+        self.pool = ProcessPoolExecutor(workers)
+        self.futures = {}
+
+    def take(self, index):
+        """The result for this PDF, or None if the processes stopped."""
+        try:
+            while self.jobs and len(self.futures) < self.workers + 2:
+                position, *arguments = self.jobs[0]
+                self.futures[position] = self.pool.submit(read_pdf, *arguments)
+                self.started(self.jobs.pop(0)[0])
+            return self.futures.pop(index).result()
+        except BrokenProcessPool:
+            return None
+
+    def close(self):
+        self.pool.shutdown(cancel_futures=True)
+
+
 def run(folder: Path):
     manifest = json.loads((folder / 'manifest.json').read_text(encoding='utf-8'))
     status = json.loads((folder / 'status.json').read_text(encoding='utf-8'))
     issues_path = folder / 'conversion_issues.csv'
     phase = 'Conversion'
+    reader = None
     last_update = 0.0
     status['started_at'] = time.time()
     def update(*, page_progress=False, **changes):
@@ -124,6 +187,20 @@ def run(folder: Path):
         all_rows, summaries = [], []
         reports = folder / 'reports'
         reports.mkdir(exist_ok=True)
+        def file_label(index):
+            return f'[{index + 1}/{total_files}] {manifest["files"][index]["name"]}'
+        def started(index):
+            status['files'][index]['state'] = 'running'
+            converter.log(f'Converting {file_label(index)} ({status["files"][index]["pages"]:,} pages).')
+        readable = [(index, source['path'], manifest['english']) for index, source in enumerate(manifest['files'])
+                    if status['files'][index]['state'] != 'failed']
+        # OCR shares one model on the GPU, so it always reads one PDF at a time.
+        workers = min(FAST_WORKERS, len(readable), os.cpu_count() or 1) if (
+            manifest.get('speed') == 'fast' and engine is None) else 1
+        if workers > 1:
+            reader = ReadAhead(readable, workers, started)
+            converter.log(f'Fast mode: reading {workers} PDFs at once.')
+            update(state='running', message=f'Reading {workers} PDFs at once')
         for index, source in enumerate(manifest['files']):
             item = status['files'][index]
             if item['state'] == 'failed':
@@ -131,35 +208,32 @@ def run(folder: Path):
                 status['finished_files'] += 1
                 update()
                 continue
-            file_label = f'[{index + 1}/{total_files}] {source["name"]}'
-            item['state'] = 'running'
-            converter.log(f'Converting {file_label} ({item["pages"]:,} pages).')
-            update(state='running', message=f'Converting {source["name"]}')
-            entries, issues = [], {}
-            checks, processing_page = {}, None
+            result = reader.take(index) if reader else None
+            if reader and result is None:
+                reader.close()
+                reader = None
+                converter.log('Reading several PDFs at once stopped, possibly because the PC ran out of memory. '
+                              'Continuing with one PDF at a time.')
+            if result:
+                status['finished_pages'] += result['pages_read']
+                item.update(page=result['pages_read'], rows=len(result['entries']))
+                status['message'] = f'Reading {workers} PDFs at once — finished {source["name"]}'
+            else:
+                started(index)
+                update(state='running', message=f'Converting {source["name"]}')
+                def page_done(page, pages, rows):
+                    status['finished_pages'] += 1
+                    item.update(page=page, rows=rows)
+                    update(page_progress=True, message=f'{source["name"]} — page {page} of {pages}')
+                result = read_pdf(source['path'], manifest['english'], engine, page_done)
+            entries, issues, checks = result['entries'], result['issues'], result['checks']
+            processing_page = result['processing_page']
             summary = {'source': source['name']}
+            if 'cover' in result:
+                summary['cover'] = result['cover']
             try:
-                with pymupdf.open(source['path']) as doc:
-                    cover, expected = converter.parse_cover(converter.cover_text(doc[0]))
-                    summary['cover'] = cover
-                    metadata = converter.voter_metadata(cover)
-                    args = SimpleNamespace(pdf_pages=len(doc), english=manifest['english'],
-                        no_review_images=True, dpi=400, retry_dpi=600, min_confidence=.92)
-                    for page in doc:
-                        processing_page = page.number + 1
-                        result = converter.process_page(page, metadata, engine, args)
-                        entries.extend(result['records'])
-                        if result['issues']:
-                            issues[str(page.number + 1)] = result['issues']
-                        status['finished_pages'] += 1
-                        item.update(page=page.number + 1, rows=len(entries))
-                        update(page_progress=True, message=f'{source["name"]} — page {page.number + 1} of {len(doc)}')
-                    processing_page = None
-                    checks = converter.validate(entries, expected, True)
-                    if issues:
-                        checks['structural_errors'].append('unresolved_page_layout_issues')
-                    if not entries:
-                        raise ValueError('No voter records found. This layout may need OCR or a layout adjustment.')
+                if result['error']:
+                    raise ValueError(result['error'])
                 if len(all_rows) + len(entries) > 1048575:
                     raise OverflowError('Combined data exceeds Excel’s single-sheet limit. Convert a smaller folder.')
                 first_row = len(all_rows) + 2
@@ -182,7 +256,7 @@ def run(folder: Path):
                 detail = f' {issue_count:,} issues in the CSV.' if issue_count else ''
                 if issue_example:
                     detail += f' {issue_example}'
-                converter.log(f'{outcome} {file_label}. {len(entries):,} rows extracted. {checks["count_message"]}{detail}')
+                converter.log(f'{outcome} {file_label(index)}. {len(entries):,} rows extracted. {checks["count_message"]}{detail}')
             except OverflowError:
                 raise
             except Exception as error:
@@ -195,9 +269,12 @@ def run(folder: Path):
                     [(processing_page, None, None, '', f'PDF excluded. {message}')])
                 append_issues(issues_path, source['name'],
                     conversion_issues([], issues, {}, manifest['mode']))
-                converter.log(f'FAILED {file_label}. {message}')
+                converter.log(f'FAILED {file_label(index)}. {message}')
             status['finished_files'] += 1
             update()
+        if reader:
+            reader.close()  # free the memory before the Excel is written
+            reader = None
         converter.write_json(reports / 'summary.json', {'method': manifest['mode'], 'headers': headers,
             'rows': len(all_rows), 'sources': summaries,
             'note': 'Direct text is not OCR verified. OCR model output still requires review. Serial numbers are validated separately for each PDF.'})
@@ -238,6 +315,9 @@ def run(folder: Path):
                 converter.log(f'Could not update the issues CSV: {report_error}')
         update(state='failed', message=message, finished_at=time.time())
         return 1
+    finally:
+        if reader:
+            reader.close()
     return 0
 
 
