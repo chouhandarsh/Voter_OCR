@@ -80,6 +80,7 @@ $('clear').onclick = () => { $('folder-input').value = ''; $('folder-input').dis
 document.querySelectorAll('input[name=mode]').forEach(input => input.onchange = () => {
   document.querySelectorAll('.mode-card').forEach(card => card.classList.toggle('selected', card.querySelector('input').checked));
   $('summary-mode').textContent = input.value === 'ocr' ? 'Hindi OCR · GPU' : 'Direct text';
+  $('speed-field').hidden = input.value === 'ocr';
 });
 function displayLog(message, hasLog) {
   const log = $('log');
@@ -130,8 +131,11 @@ function displayStatus(data) {
     link.href = `/api/jobs/${jobId}/download/${kind}`;
   }
   $('download-log').href = `/api/jobs/${jobId}/download/log`;
-  if (renaming === null && document.activeElement !== $('save-name')) $('save-name').value = data.name || '';
-  savedName = data.name || ''; showSaveHelp();
+  // A reply that was requested before a rename still has the old name.
+  if (renaming === null && data.renames === renames) {
+    if (document.activeElement !== $('save-name')) $('save-name').value = data.name || '';
+    savedName = data.name || ''; showSaveHelp();
+  }
   $('saved-path').textContent = $('downloads').hidden ? '' : 'Saved on this computer: ' + data.output_folder;
   displayLog(data.log?.trimEnd() || data.message || 'Waiting for processing to start…', Boolean(data.log));
   renderFiles(data.files, true);
@@ -139,7 +143,8 @@ function displayStatus(data) {
   if (terminal) { clearInterval(polling); polling = null; setBusy(false); $('convert').textContent = 'Convert folder'; }
 }
 async function poll() {
-  try { const response = await fetch(`/api/jobs/${jobId}`); if (response.status === 404) { clearInterval(polling); polling = null; localStorage.removeItem('chunavwala-job'); setBusy(false); error('Previous conversion not found. Select a folder to start again.'); return; } if (!response.ok) throw new Error('Could not read conversion status.'); displayStatus(await response.json()); error(''); }
+  const renamesBefore = renames;
+  try { const response = await fetch(`/api/jobs/${jobId}`); if (response.status === 404) { clearInterval(polling); polling = null; localStorage.removeItem('chunavwala-job'); setBusy(false); error('Previous conversion not found. Select a folder to start again.'); return; } if (!response.ok) throw new Error('Could not read conversion status.'); displayStatus({...await response.json(), renames:renamesBefore}); error(''); }
   catch (err) { error('Connection interrupted. Keep the local app running. ' + err.message); }
 }
 $('convert').onclick = () => {
@@ -156,7 +161,7 @@ $('convert').onclick = () => {
   displayLog('Waiting for the folder import to finish…', false);
   $('job-title').textContent = 'Importing your folder'; $('job-message').textContent = 'Copying selected PDFs into the local workspace.';
   const form = new FormData(); form.append('mode', document.querySelector('input[name=mode]:checked').value); form.append('english', $('english').checked ? 'transliterate' : 'blank');
-  form.append('name', chosenName());
+  form.append('name', chosenName()); form.append('speed', document.querySelector('input[name=speed]:checked').value);
   files.forEach(file => form.append('files', file, file.webkitRelativePath || file.name));
   if ($('template').files[0]) form.append('template', $('template').files[0]);
   const request = new XMLHttpRequest(); request.open('POST','/api/jobs'); request.setRequestHeader('X-Chunavwala','1');
@@ -170,7 +175,7 @@ $('convert').onclick = () => {
   request.onerror = () => { error('The local server is not reachable. Run start_chunavwala.ps1 and try again.'); setBusy(false); $('convert').textContent = 'Convert folder'; };
   request.send(form);
 };
-let saveFolder = '', savedName = '', renaming = null;
+let saveFolder = '', savedName = '', renaming = null, renames = 0;
 function showSaveHelp(problem = '') {
   $('save-name-help').textContent = problem || (!savedName ? 'Enter a name for the folder and its files.'
     : saveFolder ? `Files are saved in a folder named ${savedName}.`
@@ -179,6 +184,7 @@ function showSaveHelp(problem = '') {
 }
 async function renameJob() {
   const name = spaced($('save-name').value), job = jobId;
+  renames += 1;
   if (name === savedName) { $('save-name').value = savedName; showSaveHelp(); return true; }
   try {
     if (!name) throw new Error('Enter a name.');
@@ -203,10 +209,19 @@ function displaySaveFolder(folder) {
   $('clear-save-folder').hidden = !folder;
   showSaveHelp();
 }
+async function checkVersion() {
+  try {
+    const health = await (await fetch('/api/health')).json();
+    $('update-notice').hidden = Boolean(health.version) && !health.outdated;
+  } catch { /* The connection message is shown elsewhere. */ }
+}
+checkVersion();
+window.addEventListener('focus', checkVersion);
 async function localRequest(path, method = 'POST', body = null) {
   const headers = {'X-Chunavwala':'1', ...(body && {'Content-Type':'application/json'})};
   const response = await fetch(path, {method, headers, body: body && JSON.stringify(body)});
   const data = await response.json().catch(() => ({}));
+  if (response.status === 404 && data.detail === 'Not Found') checkVersion();
   if (!response.ok) throw new Error(typeof data.detail === 'string' ? data.detail : 'The local app could not complete this request.');
   return data;
 }
@@ -376,6 +391,7 @@ function renderFix() {
   const active = fixing();
   $('compare').disabled = active;
   $('fix-message').textContent = fix.message || '';
+  if (fix.output_folder && !$('downloads').hidden) $('saved-path').textContent = 'Saved on this computer: ' + fix.output_folder;
   $('fix-message').classList.toggle('failed', fix.state === 'failed');
   $('fix-downloads').hidden = active || !fix.fixed_ready;
   $('fix-stale').hidden = active || !fix.applied || fix.applied.revision === dictionaryRevision;

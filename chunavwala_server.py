@@ -1,5 +1,6 @@
 """Local web app. Start with start_chunavwala.ps1; never expose on a public host."""
 from __future__ import annotations
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -115,6 +116,7 @@ def run_job(job_id):
             with (folder / 'worker.log').open('a', encoding='utf-8') as stream:
                 print(f'{time.strftime("%H:%M:%S")} {final_message}', file=stream)
         save_json(folder / 'status.json', status)
+    use_job_name(job_id)
 
 
 @app.middleware('http')
@@ -133,16 +135,29 @@ def index():
     return FileResponse(ROOT / 'web' / 'index.html')
 
 
+def code_version():
+    """Changes when the program files loaded by this server change. The page itself is read from disk."""
+    names = ('chunavwala_server.py', 'corrections.py', 'voter_pdf_to_excel.py')
+    return hashlib.sha1(b''.join((ROOT / name).read_bytes() for name in names)).hexdigest()[:16]
+
+
+VERSION = code_version()
+
+
 @app.get('/api/health')
 def health():
-    return {'app': 'Chunavwala Converter', 'ready': True}
+    # An app that keeps running after an update has a newer page than server, and its edits fail.
+    return {'app': 'Chunavwala Converter', 'ready': True, 'version': VERSION, 'outdated': code_version() != VERSION}
 
 
 @app.post('/api/jobs')
 def create_job(mode: str = Form(...), english: str = Form('transliterate'), name: str = Form(''),
+               speed: str = Form('normal'),
                files: list[UploadFile] = File(...), template: UploadFile | None = File(None)):
     if mode not in ['direct', 'ocr'] or english not in ['transliterate', 'blank']:
         raise HTTPException(400, 'Choose Direct or OCR and a valid English-name setting.')
+    if speed not in ['normal', 'fast']:
+        raise HTTPException(400, 'Choose Fast or Normal speed.')
     if not files or len(files) > 2000:
         raise HTTPException(400, 'Select between 1 and 2,000 PDFs.')
     if any(not (f.filename or '').lower().endswith('.pdf') for f in files):
@@ -186,7 +201,7 @@ def create_job(mode: str = Form(...), english: str = Form('transliterate'), name
         store(template, destination)
         template_path = str(destination)
     save_json(folder / 'manifest.json', {'job_id': job_id, 'files': manifest_files,
-        'mode': mode, 'english': english, 'template': template_path})
+        'mode': mode, 'speed': speed, 'english': english, 'template': template_path})
     save_json(folder / 'status.json', {'job_id': job_id, 'state': 'queued', 'mode': mode,
         'message': 'Waiting to start', 'files': [{'name': item['name'], 'state': 'queued', 'rows': 0} for item in manifest_files],
         'total_files': len(files), 'finished_files': 0, 'total_pages': 0, 'finished_pages': 0,
@@ -209,29 +224,40 @@ def status(job_id: str):
     return result
 
 
+def use_job_name(job_id):
+    """Give the job folder its chosen name. While work is running, or a file is open in Excel, the
+    folder cannot move; this is called again after each step and when the app starts."""
+    with lock:
+        folder = job_folder(job_id)
+        name = job_name(folder, job_id)
+        if not name or re.fullmatch(re.escape(name) + r'( \(\d+\))?', folder.name):
+            return folder
+        state = json.loads((folder / 'status.json').read_text(encoding='utf-8'))
+        if (job_id in processes or state['state'] in ['queued', 'running', 'loading', 'exporting']
+                or fix_state(folder)['state'] in FIX_ACTIVE):
+            return folder
+        target = next(path for path in free_folder(name) if not path.exists())
+        for delay in (.1, .3, .6, 0):
+            try:
+                folder.rename(target)
+                break
+            except PermissionError:  # often a virus scan of a file that was just written
+                time.sleep(delay)
+        else:
+            return folder
+        state['output_folder'] = str(target)
+        save_json(target / 'status.json', state)
+        return target
+
+
 @app.post('/api/jobs/{job_id}/name')
 def rename_job(job_id: str, name: str = Body(..., embed=True)):
     name = clean_name(name)
     if not name:
         raise HTTPException(400, 'Enter a name.')
     with lock:
-        folder = job_folder(job_id)
-        marker = folder / f'{job_id}.job'
-        if job_name(folder, job_id) != name:
-            marker.write_text(name, encoding='utf-8')
-            state = json.loads((folder / 'status.json').read_text(encoding='utf-8'))
-            busy = (job_id in processes or state['state'] in ['queued', 'running', 'loading', 'exporting']
-                    or fix_state(folder)['state'] in FIX_ACTIVE)
-            if not busy:
-                target = next(path for path in free_folder(name) if not path.exists())
-                try:
-                    folder.rename(target)
-                    folder = target
-                    state['output_folder'] = str(folder)
-                    save_json(folder / 'status.json', state)
-                except PermissionError:
-                    pass  # A file is open, for example in Excel. Downloads still use the new name.
-        return {'name': name, 'output_folder': str(folder)}
+        (job_folder(job_id) / f'{job_id}.job').write_text(name, encoding='utf-8')
+        return {'name': name, 'output_folder': str(use_job_name(job_id))}
 
 
 @app.post('/api/jobs/{job_id}/cancel')
@@ -374,6 +400,7 @@ def fix_state(folder):
     path = folder / 'fix.json'
     state = json.loads(path.read_text(encoding='utf-8')) if path.is_file() else {'state': 'none', 'message': ''}
     state['fixed_ready'] = (folder / 'Chunavwala_Combined_fixed.xlsx').is_file()
+    state['output_folder'] = str(folder)
     return state
 
 
@@ -392,6 +419,7 @@ def run_fix(job_id, task):
     if state['state'] in FIX_ACTIVE:
         state.update(state='failed', message=error)
         save_json(folder / 'fix.json', state)
+    use_job_name(job_id)
 
 
 def start_fix(job_id, task, **changes):
@@ -402,7 +430,8 @@ def start_fix(job_id, task, **changes):
         state = fix_state(folder)
         if state['state'] in FIX_ACTIVE:
             raise HTTPException(409, 'A comparison or fix is already running for this Excel.')
-        state.pop('fixed_ready')
+        for key in ('fixed_ready', 'output_folder'):
+            state.pop(key)
         state.update(state='queued', task=task, message='Waiting to start', **changes)
         save_json(folder / 'fix.json', state)
     # The conversion queue is shared, so that two large workbooks are never in memory together.
@@ -520,6 +549,9 @@ def recover_jobs():
         if previous['state'] in FIX_ACTIVE:
             previous.update(state='failed', message='The local app was restarted. Start this step again.')
             save_json(path, previous)
+    for path in list(JOBS.glob('*/*.job')):
+        if (path.parent / 'status.json').is_file():
+            use_job_name(path.stem)
 
 if __name__ == '__main__':
     import uvicorn
