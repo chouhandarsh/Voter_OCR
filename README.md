@@ -92,7 +92,24 @@ After a conversion, the **Compare and fix** panel corrects the Excel in four ste
    MDB only spells differently are not listed, because the newer roll may be right.
 3. **Apply changes** saves the ticked words in the dictionary, corrects the Excel with every
    word in the dictionary, and then makes the English text from the corrected Hindi.
+   If the MDB has a phone number for a voter with the same EPIC number, it is added to the
+   empty `MobileNo` column.
 4. **Download corrected Excel**, and **Download list of changes** to see every changed cell.
+
+**Voter to check**, beside each conversion mistake and each dictionary word, shows where to find
+a voter who has the word: the voter ID (EPIC), part, PDF page and serial number. **Show all**
+lists the other voters too (the first 1,000), with the father or husband, house, age and PDF
+file name.
+
+- **Open PDF page** opens the PDF at that page. It uses the copy kept in the conversion's
+  `inputs` folder, so it is not shown if that folder was cleared.
+- **Open in MDB** shows your Excel and the MDB side by side, then every column of the MDB
+  record. **Open a voter in the MDB** does the same for any voter ID. It reads the MDB file each
+  time, so the file must stay where it was when it was compared. Microsoft Access is not needed.
+
+The links work only on this computer while the app is running. The voter details are prepared
+during the comparison, or once when an earlier conversion is opened, and are kept in
+`voters.sqlite` in the job folder (about 50 MB for 330,000 voters).
 
 The original Excel is never changed. **Apply changes** also works without a comparison or
 with an empty dictionary, so saved corrections and the English address can be used on any
@@ -115,6 +132,10 @@ Only whole words are replaced, never part of a longer word. Each correction has 
 
 Names, relative names, constituency, booth and section are corrected, and English names are
 made again from the corrected Hindi. House numbers, ages and voter IDs are never replaced.
+
+Phone numbers are saved as 10 digits, without `+91`. Text that is not an Indian mobile number is
+left out, and a number that is already in the Excel is kept. The added numbers are also in the
+list of changes. Comparisons made before this feature need **Compare with MDB** once more.
 
 The **Dictionary** section lists, searches, adds, edits and deletes corrections. It is saved in
 `dictionary/dictionary.json`, outside the job folders and outside Git. Copy that file to
@@ -220,7 +241,7 @@ The first PaddleOCR import can take a few minutes on Windows.
 | Age | Age as a number |
 | House | House identifier as text; preserves `27`, `०२७/क`, slashes and zeros |
 | Gender | Printed gender category |
-| MobileNo | Blank: not present in this PDF |
+| MobileNo | Blank: not present in this PDF. The corrected Excel has the number from the MDB (`MOBILE_NO`) when the EPIC number matches |
 | NirvachakNameEng | Derived romanization of the selected Hindi voter name |
 | RelativeNameEng | Derived romanization of the selected Hindi relative name |
 
@@ -256,6 +277,12 @@ record identifies these two columns as derived. Use `--english blank` to omit th
   the Python script uses openpyxl. Both paths reopen and compare the saved values.
 
 ## Dependencies / fresh installation
+
+**For Direct mode only** (no GPU needed), install Python 3.11 (64-bit), clone the repository and
+double-click `Start Chunavwala.bat`. The first start installs `requirements-web.txt`, which needs
+Internet access. If the app cannot start, the window shows the reason.
+
+The rest of this section is for OCR mode.
 
 The installed environment tested in this session has Python 3.11, PaddleOCR 3.7.0,
 PaddleX 3.7.2, and GPU PaddlePaddle 3.2.1 with CUDA 12.9. A CUDA tensor operation

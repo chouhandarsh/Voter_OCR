@@ -256,7 +256,7 @@ localRequest('/api/save-folder', 'GET').then(data => displaySaveFolder(data.fold
 $('cancel').onclick = async () => { if (!jobId) return; $('cancel').disabled = true; try { await fetch(`/api/jobs/${jobId}/cancel`,{method:'POST',headers:{'X-Chunavwala':'1'}}); await poll(); } finally { $('cancel').disabled = false; } };
 // ---------------------------------------------------------------- compare, dictionary and fixes
 const PAGE = 100;
-const places = {names:'Names', address:'Address'};
+const scopes = {names:'Names', address:'Address'};
 const reach = {all:'Every voter', safe:'Every voter, unless their MDB record disagrees', edited:'Every voter, unless their MDB record has the wrong word'};
 let suggestions = [], selected = new Set(), shownSuggestions = PAGE;
 let dictionary = [], dictionaryRevision = '', shownDictionary = PAGE;
@@ -301,7 +301,7 @@ async function saveEdit(path, body, message, place, redraw) {
     const data = await localRequest(path, 'POST', body);
     dictionary = data.entries; dictionaryRevision = data.revision;
     $('dictionary-count').textContent = dictionary.length.toLocaleString();
-    redraw(); renderFix(); saveResult(message, false, place);
+    redraw(); renderFix(); loadPlaces(); saveResult(message, false, place);
     return data;
   } catch (err) { saveResult(err.message, true, place); return null; }
 }
@@ -317,13 +317,94 @@ function renderSelection() {
   const ready = !$('fix-panel').hidden;
   document.querySelectorAll('.apply-changes').forEach(button => { button.disabled = fixing(); button.hidden = !ready; });
   document.querySelectorAll('.apply-note').forEach(note => {
-    note.textContent = !ready ? '' : words.length ? `Words to correct: ${words.join(' + ')}` : 'No words to correct. This only adds the English address and section.';
+    note.textContent = !ready ? '' : words.length ? `Words to correct: ${words.join(' + ')}` : `No words to correct. This only adds the English address and section${fix.compared?.counts.mobiles ? ', and the phone numbers from the MDB' : ''}.`;
   });
+}
+// Where to find the voters who have a word: voter ID, part, PDF page and serial number.
+let places = {}, placesState = 'loading', placesRun = 0;
+const hasPlaces = () => Boolean(fix.voters_ready) && !$('fix-panel').hidden;
+const pdfPlace = voter => [['Part', voter.part], ['Page', voter.page], ['Serial', voter.serial]].filter(([, value]) => value).map(pair => pair.join(' ')).join(' · ');
+function detail(text, className = 'count-detail') { const line = document.createElement('div'); line.className = className; line.textContent = text; return line; }
+function newTab(text, href, label) {
+  const link = document.createElement('a');
+  link.className = 'link-button'; link.textContent = text; link.href = href; link.target = '_blank'; link.rel = 'noopener'; link.setAttribute('aria-label', label);
+  return link;
+}
+function voterLinks(voter) {
+  const links = document.createElement('div'), who = voter.epic || `Excel row ${voter.row}`; links.className = 'voter-links';
+  if (voter.pdf_ready) links.append(newTab('Open PDF page', `/api/jobs/${jobId}/pdf?row=${voter.row}#page=${voter.page || 1}`, `Open the PDF page of ${who}`));
+  if (voter.in_mdb && voter.epic) links.append(newTab('Open in MDB', `/voter?job=${jobId}&epic=${encodeURIComponent(voter.epic)}`, `Open ${who} in the MDB`));
+  return links;
+}
+function placeCell(id, word) {
+  const box = document.createElement('div');
+  box.className = 'place'; box.dataset.word = id; box.dataset.label = word; fillPlace(box);
+  return box;
+}
+function fillPlace(box) {
+  const id = box.dataset.word, found = places[id];
+  const shown = found ? `${id} ${found.count} ${found.voter.row}` : placesState;
+  if (box.dataset.shown === shown) return;
+  box.dataset.shown = shown; box.list?.remove(); box.list = null;
+  if (!found) { box.replaceChildren(detail({loading:'Looking…', ready:'Not in this Excel'}[placesState] || placesState)); return; }
+  const {voter, count} = found, button = document.createElement('button');
+  button.type = 'button'; button.className = 'link-button';
+  const label = open => { button.textContent = open ? 'Hide' : count > 1 ? `Show all ${count.toLocaleString()} voters` : 'Show details'; button.setAttribute('aria-expanded', String(open)); button.setAttribute('aria-label', `${button.textContent}: ${box.dataset.label}`); };
+  label(false);
+  button.onclick = () => {
+    const open = !box.list || box.list.hidden, row = box.closest('tr');
+    if (box.list) box.list.hidden = !open;
+    else { box.list = voterRows(id, row.cells.length); row.after(box.list); }
+    label(open);
+  };
+  const links = voterLinks(voter); links.prepend(button);
+  box.replaceChildren(detail(voter.epic || 'Voter ID blank', 'place-epic'), detail(pdfPlace(voter), 'place-where'), links);
+}
+async function loadPlaces() {
+  if (!hasPlaces()) return;
+  const run = ++placesRun, job = jobId;
+  placesState = 'loading'; document.querySelectorAll('.place').forEach(fillPlace);
+  let words = null, state = 'ready';
+  try { words = (await localRequest(`/api/jobs/${job}/word-places`, 'GET')).words; } catch (err) { state = err.message; }
+  if (run !== placesRun || job !== jobId) return;
+  if (words) places = words;
+  placesState = state;
+  document.querySelectorAll('.place').forEach(fillPlace);
+}
+function voterRows(id, columns) {
+  const job = jobId, row = document.createElement('tr'), cell = row.insertCell(), table = document.createElement('table');
+  const more = document.createElement('button'), message = document.createElement('p');
+  row.className = 'voter-row'; cell.colSpan = columns; table.className = 'voter-table';
+  const head = table.createTHead().insertRow(), body = table.createTBody(); let loaded = 0;
+  for (const name of ['Voter ID', 'Place in the PDF', 'In your Excel', 'In the MDB', 'Open']) { const title = document.createElement('th'); title.scope = 'col'; title.textContent = name; head.append(title); }
+  more.type = 'button'; more.className = 'link-button'; more.textContent = 'Show more voters'; more.hidden = true;
+  message.setAttribute('role', 'status'); message.textContent = 'Loading…';
+  cell.append(table, message, more);
+  more.onclick = async () => {
+    more.disabled = true;
+    try {
+      const data = await localRequest(`/api/jobs/${job}/word-voters?word=${encodeURIComponent(id)}&offset=${loaded}`, 'GET');
+      for (const voter of data.voters) {
+        const line = body.insertRow();
+        cells(line, [voter.epic || 'Blank', pdfPlace(voter), voter.name || 'Blank', voter.in_mdb ? voter.mdb || '' : fix.compared ? 'Not in the MDB' : '', voterLinks(voter)]);
+        line.cells[0].append(detail(`Excel row ${voter.row.toLocaleString()}`));
+        if (voter.pdf) line.cells[1].append(detail(voter.pdf));
+        line.cells[2].append(detail(`Father or husband: ${voter.relative || 'Blank'}`), detail(`House ${voter.house || 'blank'} · Age ${voter.age || 'blank'}`));
+        if (voter.address) line.cells[2].append(detail(voter.address));
+      }
+      loaded += data.voters.length; more.hidden = !data.more; more.textContent = 'Show more voters';
+      message.textContent = !loaded ? 'No voters found.' : !data.more && loaded >= 1000 ? 'Only the first 1,000 voters are listed.' : '';
+    } catch (err) { message.textContent = err.message; more.hidden = false; more.textContent = 'Try again'; }
+    finally { more.disabled = false; message.hidden = !message.textContent; }
+  };
+  more.onclick();
+  return row;
 }
 function renderSuggestions() {
   $('suggestion-count').textContent = suggestions.length.toLocaleString();
   const saved = savedWords(), listed = listedSuggestions(), body = $('suggestion-list'); body.replaceChildren();
-  if (!listed.length) emptyRow(body, 6, typed('suggestion-search') ? 'No word matches your search.' : 'No conversion mistakes found.');
+  $('suggestion-place').hidden = !hasPlaces();
+  if (!listed.length) emptyRow(body, hasPlaces() ? 7 : 6, typed('suggestion-search') ? 'No word matches your search.' : 'No conversion mistakes found.');
   for (const item of listed.slice(0, shownSuggestions)) {
     const box = document.createElement('input'), status = document.createElement('span'); box.type = 'checkbox';
     const show = entry => { box.checked = Boolean(entry) || selected.has(item.id); box.disabled = Boolean(entry); status.textContent = entry ? 'In dictionary' : item.reason; };
@@ -341,7 +422,8 @@ function renderSuggestions() {
       return Boolean(data);
     });
     const row = body.insertRow();
-    cells(row, [box, item.wrong, correct, places[item.scope], status, item.affected.toLocaleString()]);
+    cells(row, [box, item.wrong, correct, scopes[item.scope], status, item.affected.toLocaleString()]);
+    if (hasPlaces()) row.insertCell().append(placeCell(item.id, item.wrong));
     if (item.also_in_mdb) {
       const note = document.createElement('div'); note.className = 'count-detail';
       note.textContent = `The MDB also has the first spelling for ${item.also_in_mdb.toLocaleString()} other voters. They stay unchanged.`;
@@ -359,20 +441,22 @@ function renderDictionary() {
   $('delete-shown').hidden = !listed.length;
   $('delete-shown').textContent = search ? `Delete ${listed.length.toLocaleString()} found` : 'Delete all';
   const body = $('dictionary-list'); body.replaceChildren();
-  if (!listed.length) emptyRow(body, 5, dictionary.length ? 'No word matches your search.' : 'No corrections yet. Compare with an MDB, or add a word above.');
+  $('dictionary-place').hidden = !hasPlaces();
+  if (!listed.length) emptyRow(body, hasPlaces() ? 6 : 5, dictionary.length ? 'No word matches your search.' : 'No corrections yet. Compare with an MDB, or add a word above.');
   for (const item of listed.slice(0, shownDictionary)) {
     let entry = item;
     const reached = document.createElement('span'); reached.textContent = reach[item.where];
+    const place = hasPlaces() && placeCell(item.id, item.wrong);
     const editor = (field, label) => wordInput(item[field], label, async word => {
       const change = {id:entry.id, wrong:entry.wrong, correct:entry.correct, [field]:word};
       const data = await saveEdit('/api/dictionary/update', change, `Saved: ${change.wrong} → ${change.correct}`, 'dictionary-message', renderSuggestions);
-      if (data) { entry = data.entry; reached.textContent = reach[entry.where]; }
+      if (data) { entry = data.entry; reached.textContent = reach[entry.where]; if (place) { place.dataset.word = entry.id; place.dataset.label = entry.wrong; } }
       return Boolean(data);
     });
     const remove = document.createElement('button'); remove.type = 'button'; remove.className = 'text-button'; remove.textContent = 'Delete';
     remove.setAttribute('aria-label', `Delete ${item.wrong}`);
     remove.onclick = () => changeDictionary('delete', {ids:[entry.id]}, `Deleted: ${entry.wrong}`);
-    cells(body.insertRow(), [editor('wrong', `Wrong word ${item.wrong}`), editor('correct', `Correct word for ${item.wrong}`), places[item.scope], reached, remove]);
+    cells(body.insertRow(), [editor('wrong', `Wrong word ${item.wrong}`), editor('correct', `Correct word for ${item.wrong}`), scopes[item.scope], reached, ...(place ? [place] : []), remove]);
   }
   $('more-dictionary').hidden = listed.length <= shownDictionary;
   $('more-dictionary').textContent = `Show more (${(listed.length - shownDictionary).toLocaleString()} left)`;
@@ -380,7 +464,7 @@ function renderDictionary() {
 function showDictionary(data) {
   dictionary = data.entries; dictionaryRevision = data.revision;
   for (const item of dictionary) selected.delete(item.id);
-  renderDictionary(); renderSuggestions(); renderFix();
+  renderDictionary(); renderSuggestions(); renderFix(); loadPlaces();
 }
 async function changeDictionary(action, body, message) {
   try { showDictionary(await localRequest(`/api/dictionary/${action}`, 'POST', body)); saveResult(message, false, 'dictionary-message'); return true; }
@@ -398,10 +482,12 @@ function renderFix() {
   for (const kind of ['fixed', 'changes']) $(`download-${kind}`).href = `/api/jobs/${jobId}/download/${kind}`;
   $('download-excel').textContent = fix.fixed_ready ? 'Download original Excel' : 'Download Excel';
   $('compare-results').hidden = !fix.compared;
+  $('voter-job').value = jobId || '';
   if (fix.compared) {
     const counts = fix.compared.counts, list = $('compare-counts'); list.replaceChildren();
     for (const [label, value] of [['MDB file', fix.compared.mdb.split(/[\\/]/).pop()], ['Voters in both', counts.matched],
-      ['Everything matches', counts.all_match], ['Not in the MDB', counts.not_in_mdb], ['Voter ID blank', counts.no_epic], ['House number differs', counts.house_differs]]) {
+      ['Everything matches', counts.all_match], ['Not in the MDB', counts.not_in_mdb], ['Voter ID blank', counts.no_epic], ['House number differs', counts.house_differs],
+      ...('mobiles' in counts ? [['Phone numbers found', counts.mobiles]] : [])]) {
       const box = document.createElement('div'), name = document.createElement('dt'), number = document.createElement('dd');
       name.textContent = label; number.textContent = typeof value === 'string' ? value : (value || 0).toLocaleString();
       box.append(name, number); list.append(box);
@@ -421,12 +507,14 @@ async function loadSuggestions() {
 }
 async function pollFix() {
   clearTimeout(fixTimer);
-  const job = jobId, wasComparing = fixing() && fix.task === 'compare';
+  const job = jobId, wasComparing = fixing() && fix.task === 'compare', hadPlaces = hasPlaces();
   try {
     const latest = await localRequest(`/api/jobs/${job}/fix`, 'GET');
     if (job !== jobId) return;
     fix = latest;
-    if (wasComparing && fix.state === 'done') await loadSuggestions();
+    const compared = wasComparing && fix.state === 'done';
+    if (compared) await loadSuggestions();
+    if (compared || hasPlaces() !== hadPlaces) { renderSuggestions(); renderDictionary(); loadPlaces(); }
     renderFix();
   } catch (err) { $('fix-message').textContent = err.message; }
   if (fixing()) fixTimer = setTimeout(pollFix, 1000);
@@ -434,11 +522,13 @@ async function pollFix() {
 async function openFix() {
   $('fix-panel').hidden = false;
   if (fixJob === jobId) return;
-  fixJob = jobId; fix = {state:'none'}; suggestions = []; selected.clear(); saveResult('', false, 'fix-save-result'); saveResult('', false, 'suggestion-message');
+  fixJob = jobId; fix = {state:'none'}; suggestions = []; places = {}; selected.clear(); saveResult('', false, 'fix-save-result'); saveResult('', false, 'suggestion-message');
   try {
     showDictionary(await localRequest('/api/dictionary', 'GET'));
     fix = await localRequest(`/api/jobs/${jobId}/fix`, 'GET');
-    await loadSuggestions();
+    await loadSuggestions(); renderDictionary(); loadPlaces();
+    // Conversions from before this list was added prepare it once, from their Excel.
+    if (!fix.voters_ready && !fixing()) { await startFix(`/api/jobs/${jobId}/voters`); return; }
   }
   catch (err) { saveResult(err.message, true, 'dictionary-message'); }
   pollFix();

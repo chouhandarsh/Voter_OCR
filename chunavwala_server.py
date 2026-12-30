@@ -20,6 +20,7 @@ from fastapi.staticfiles import StaticFiles
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 import corrections
+import voter_links
 
 ROOT = Path(__file__).resolve().parent
 JOBS = ROOT / 'outputs' / 'chunavwala'
@@ -135,9 +136,14 @@ def index():
     return FileResponse(ROOT / 'web' / 'index.html')
 
 
+@app.get('/voter')
+def voter_page():
+    return FileResponse(ROOT / 'web' / 'voter.html')
+
+
 def code_version():
     """Changes when the program files loaded by this server change. The page itself is read from disk."""
-    names = ('chunavwala_server.py', 'corrections.py', 'voter_pdf_to_excel.py')
+    names = ('chunavwala_server.py', 'corrections.py', 'voter_links.py', 'voter_pdf_to_excel.py')
     return hashlib.sha1(b''.join((ROOT / name).read_bytes() for name in names)).hexdigest()[:16]
 
 
@@ -400,6 +406,7 @@ def fix_state(folder):
     path = folder / 'fix.json'
     state = json.loads(path.read_text(encoding='utf-8')) if path.is_file() else {'state': 'none', 'message': ''}
     state['fixed_ready'] = (folder / 'Chunavwala_Combined_fixed.xlsx').is_file()
+    state['voters_ready'] = (folder / voter_links.INDEX).is_file()
     state['output_folder'] = str(folder)
     return state
 
@@ -430,7 +437,7 @@ def start_fix(job_id, task, **changes):
         state = fix_state(folder)
         if state['state'] in FIX_ACTIVE:
             raise HTTPException(409, 'A comparison or fix is already running for this Excel.')
-        for key in ('fixed_ready', 'output_folder'):
+        for key in ('fixed_ready', 'voters_ready', 'output_folder'):
             state.pop(key)
         state.update(state='queued', task=task, message='Waiting to start', **changes)
         save_json(folder / 'fix.json', state)
@@ -463,6 +470,163 @@ def get_suggestions(job_id: str):
     found = json.loads(path.read_text(encoding='utf-8')) if path.is_file() else []
     # Earlier comparisons also listed words that the MDB only spells differently.
     return {'suggestions': [item for item in found if item['where'] == corrections.SAFE]}
+
+
+def voter_index(folder):
+    index = folder / voter_links.INDEX
+    if not index.is_file():
+        raise HTTPException(400, 'The voter details are not ready yet. Refresh the page to prepare them.')
+    return index
+
+
+def input_pdfs(folder):
+    """PDF name -> the copy kept in the job folder. The folder can be renamed, so saved paths are not used."""
+    try:
+        files = json.loads((folder / 'manifest.json').read_text(encoding='utf-8'))['files']
+    except (OSError, ValueError, KeyError):
+        return {}
+    return {item['name']: folder / 'inputs' / re.split(r'[\\/]', item['path'])[-1] for item in files}
+
+
+def voter_reply(voter, pdfs, place=None):
+    copy = pdfs.get(voter['pdf'])
+    page = str(voter['Page'] or '')
+    reply = {'row': voter['row'], 'epic': voter['epic'], 'in_mdb': voter['in_mdb'], 'name': voter['NirvachakName'],
+             'relative': voter['RelativeName'], 'house': voter['House'], 'age': voter['Age'], 'part': voter['Part'],
+             'serial': voter['SerialNo'], 'page': int(page) if page.isdecimal() else None,
+             'pdf': voter['pdf'] and voter['pdf'].split('/')[-1], 'pdf_ready': bool(copy and copy.is_file())}
+    if place:
+        _, field, mdb = place
+        reply.update(mdb=mdb, address=voter[field] if field in corrections.SCOPES['address'] else None)
+    return reply
+
+
+places_lock = threading.Lock()
+places = {'index': None, 'found': {}}
+
+
+def word_places(folder):
+    """Correction ID -> its voters, for the words on the page. A word is searched once for each list of voters."""
+    index = voter_index(folder)
+    path = folder / 'suggestions.json'
+    found = json.loads(path.read_text(encoding='utf-8')) if path.is_file() else []
+    entries = {item['id']: item for item in found if item['where'] == corrections.SAFE}
+    entries.update((entry['id'], entry) for entry in read_dictionary())
+    key = (str(index), index.stat().st_mtime_ns)
+    with places_lock:
+        if places['index'] != key:
+            places.update(index=key, found={})
+        new = [entry for entry in entries.values() if (entry['id'], entry['where']) not in places['found']]
+        if new:
+            known = folder / 'compare_rows.json'
+            known = json.loads(known.read_text(encoding='utf-8')) if known.is_file() else {}
+            result = corrections.find_words(index, new, known)
+            places['found'].update(((entry['id'], entry['where']), result[entry['id']]) for entry in new)
+        return index, {key: places['found'][key, entry['where']] for key, entry in entries.items()}
+
+
+@app.get('/api/jobs/{job_id}/word-places')
+def get_word_places(job_id: str):
+    """How many voters have each word, and where to find the first one."""
+    folder = job_folder(job_id)
+    index, found = word_places(folder)
+    found = {key: item for key, item in found.items() if item['voters']}
+    voters, pdfs = voter_links.voters_by_id(index, [item['voters'][0][0] for item in found.values()]), input_pdfs(folder)
+    return {'words': {key: {'count': item['count'], 'voter': voter_reply(voters[item['voters'][0][0]], pdfs)}
+                      for key, item in found.items()}}
+
+
+@app.get('/api/jobs/{job_id}/word-voters')
+def get_word_voters(job_id: str, word: str, offset: int = 0):
+    """The voters who have one word, 25 at a time."""
+    folder = job_folder(job_id)
+    index, found = word_places(folder)
+    if word not in found:
+        raise HTTPException(404, 'This word is no longer in the list. Refresh the page.')
+    offset = max(0, offset)
+    listed = found[word]['voters'][offset:offset + 25]
+    voters, pdfs = voter_links.voters_by_id(index, [place[0] for place in listed]), input_pdfs(folder)
+    return {'voters': [voter_reply(voters[place[0]], pdfs, place) for place in listed],
+            'more': offset + 25 < len(found[word]['voters'])}
+
+
+@app.post('/api/jobs/{job_id}/voters')
+def prepare_voters(job_id: str):
+    """Prepare the voter details for a conversion that was finished before the page listed voters."""
+    state = fix_state(job_folder(job_id))
+    return start_fix(job_id, 'voters', previous_message=state['message'] if state['state'] == 'done' else '')
+
+
+@app.get('/api/jobs/{job_id}/pdf')
+def open_pdf(job_id: str, row: int):
+    """The PDF of one Excel row. The page adds #page=… so that the browser opens the right page."""
+    folder = job_folder(job_id)
+    voter = voter_links.voters_by_id(voter_index(folder), [row - 2]).get(row - 2)
+    target = voter and input_pdfs(folder).get(voter['pdf'])
+    if not target or not target.is_file():
+        raise HTTPException(404, 'This PDF is no longer in the conversion folder. Open it from your own PDF folder.')
+    return FileResponse(target, media_type='application/pdf', filename=voter['pdf'].split('/')[-1],
+                        content_disposition_type='inline')
+
+
+def read_mdb_voter(mdb, epic):
+    try:
+        result = subprocess.run([sys.executable, str(ROOT / 'voter_links.py'), str(mdb), epic], cwd=ROOT,
+            capture_output=True, text=True, encoding='utf-8', timeout=90,
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
+        reply = json.loads(result.stdout)
+    except subprocess.TimeoutExpired:
+        raise HTTPException(500, 'The MDB file took too long to answer. Try again.')
+    except ValueError:
+        raise HTTPException(500, 'The MDB file could not be read.')
+    if 'error' in reply:
+        raise HTTPException(500, reply['error'])
+    return reply
+
+
+# Label, Excel column, MDB columns, and the form in which the two must be the same. Details without
+# one can change between two rolls, so they are shown but not marked as different.
+VOTER_DETAILS = (
+    ('Name', 'NirvachakName', ('FM_NAME_V1', 'LASTNAME_V1'), corrections.normal),
+    ('Father or husband', 'RelativeName', ('RLN_FM_NM_V1', 'RLN_L_NM_V1'), corrections.normal),
+    ('House number', 'House', ('C_HOUSE_NO_V1',), corrections.house_key),
+    ('Age', 'Age', ('AGE',), None), ('Gender', 'Gender', ('GENDER',), None),
+    ('Part number', 'Part', ('PART_NO',), None), ('Serial number', 'SerialNo', ('SLNOINPART',), None),
+    ('Section', 'Section', ('SECTION_NAME_V1',), None),
+    ('Polling station', 'Booth', ('PART_NAME_V1', 'PSBUILDING_NAME_V1'), None))
+GENDERS = {'M': 'पुरुष', 'F': 'महिला'}
+
+
+@app.get('/api/jobs/{job_id}/voter')
+def get_voter(job_id: str, epic: str):
+    folder = job_folder(job_id)
+    epic = corrections.normal(epic).upper()
+    if not 1 <= len(epic) <= 50:
+        raise HTTPException(400, 'Enter a voter ID.')
+    compared = fix_state(folder).get('compared')
+    if not compared:
+        raise HTTPException(400, 'Compare this Excel with an MDB first.')
+    mdb = Path(compared['mdb'])
+    if not mdb.is_file():
+        raise HTTPException(404, f'The MDB file is no longer at {mdb}. Put it back, or compare with it again.')
+    index = folder / voter_links.INDEX
+    excel = voter_links.voters_with_epic(index, epic) if index.is_file() else []
+    pdfs = input_pdfs(folder)
+    found = read_mdb_voter(mdb, epic)
+    details, records = [], [{key.upper(): value for key, value in record.items()} for record in found['records']]
+    for label, column, columns, form in VOTER_DETAILS:
+        ours = [voter.get(column) for voter in excel]
+        joiner = ', ' if label == 'Polling station' else ' '
+        theirs = [joiner.join(dict.fromkeys(str(record[name]).strip() for name in columns
+                                            if record.get(name) not in (None, ''))) for record in records]
+        if label == 'Gender':
+            theirs = [GENDERS.get(value, value) for value in theirs]
+        details.append({'label': label, 'excel': ours, 'mdb': theirs, 'different': bool(
+            form and ours and theirs and len({form(value) for value in ours + theirs}) > 1)})
+    return {'epic': epic, 'name': next(iter(details[0]['mdb'] + details[0]['excel']), ''), 'mdb_file': mdb.name,
+            'mdb_path': str(mdb), 'table': found['table'], 'excel_ready': index.is_file(), 'details': details,
+            'different': any(item['different'] for item in details),
+            'excel': [voter_reply(voter, pdfs) for voter in excel], 'mdb': records}
 
 
 @app.post('/api/jobs/{job_id}/compare')

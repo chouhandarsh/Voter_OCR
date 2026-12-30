@@ -13,6 +13,7 @@ import re
 import time
 import unicodedata
 
+import voter_links
 from voter_pdf_to_excel import DIGITS, REPEATED_CLUSTER, REPEATED_SIGN, write_json
 
 NAME_FIELDS = ('NirvachakName', 'RelativeName')
@@ -401,3 +402,52 @@ def compare(rows: list[dict], mdb: dict[str, dict]) -> dict:
     return {'counts': dict(counts), 'suggestions': suggestions,
             'truths': {field: {str(k): v for k, v in values.items()} for field, values in truths.items()},
             'agree': {field: values.decode() for field, values in agree.items()}}
+
+
+# ---------------------------------------------------------------- voters who have a word
+
+MAX_LISTED = 1000  # voters listed for one word; a wrong word in the constituency name is in every row
+
+
+def find_words(index: Path, entries: list[dict], known: dict) -> dict[str, dict]:
+    """Find the voters each correction would change, in Excel order.
+
+    index: the file from voter_links. known: the saved comparison, or {}. Returns correction ID ->
+    {'count': voters, 'voters': [(voter, column, MDB text or None)]}, with MAX_LISTED voters or fewer."""
+    rules = Rules(entries)
+    found = {entry['id']: {'count': 0, 'voters': []} for entry in entries}
+
+    def hits(scope, text, truth):
+        words = split_words(scope, text)
+        return {entry['id'] for i in range(len(words)) for size, options in rules.matches(scope, words, i)
+                for entry in options if rules.choose([entry], text, words[i][0], words[i + size - 1][1], truth)}
+
+    if 'names' in rules.phrases:
+        truths, agree = known.get('truths', {}), known.get('agree', {})
+        starts = {word for scope, word in rules.sizes if scope == 'names'}
+        columns = [(field, truths.get(field, {}), agree.get(field, '')) for field in NAME_FIELDS]
+        for voter, *texts in voter_links.query(index, 'SELECT id, name, relative FROM voters ORDER BY id'):
+            counted = set()
+            for text, (field, others, same) in zip(texts, columns):
+                if not text or starts.isdisjoint(map(normal_word, text.split())):
+                    continue
+                truth = normal(text) if same[voter:voter + 1] == '1' else others.get(str(voter))
+                for key in hits('names', text, truth) - counted:
+                    counted.add(key)
+                    found[key]['count'] += 1
+                    if len(found[key]['voters']) < MAX_LISTED:
+                        found[key]['voters'].append((voter, field, truth))
+    if 'address' in rules.phrases:
+        for shared, texts in voter_links.query(index, 'SELECT id, texts FROM shared ORDER BY id'):
+            matched = {}
+            for field, text in zip(voter_links.SHARED, json.loads(texts)):
+                if field in SCOPES['address'] and text:
+                    for key in hits('address', text, None):
+                        matched.setdefault(key, field)
+            if matched:
+                voters = [key for key, in voter_links.query(index, 'SELECT id FROM voters WHERE shared = ? ORDER BY id', (shared,))]
+                for key, field in matched.items():
+                    found[key]['count'] += len(voters)
+                    space = MAX_LISTED - len(found[key]['voters'])
+                    found[key]['voters'] += [(voter, field, None) for voter in voters[:space]]
+    return found

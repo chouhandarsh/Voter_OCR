@@ -154,8 +154,8 @@ class FixFlowTests(unittest.TestCase):
             row.update(Page='0003', SerialNo=1, Epic=epic, Booth='5 - प्रा0वि0 कटरा', Section='1-रसूलपुर आंशिक', NirvachakName=name, RelativeName='राम', House='1', Age=40,
                        NirvachakNameEng=converter.romanize(name), RelativeNameEng='RAM')
             self.rows.append(list(row.values()))
-        cover = {'sheet': 'Cover details', 'headers': ['Source PDF', 'Sections', 'Cover text'],
-                 'rows': [['a.pdf', f'1-मस्{Z} जिदिया', f'1-मस्{Z} जिदिया']]}
+        cover = {'sheet': 'Cover details', 'headers': ['Source PDF', 'Sections', 'Cover text', 'First Excel row', 'Last Excel row'],
+                 'rows': [['rolls/a.pdf', f'1-मस्{Z} जिदिया', f'1-मस्{Z} जिदिया', 2, 4]]}
         converter.export_excel({'headers': converter.HEADERS, 'sheet': 'Sheet1', 'rows': self.rows, 'cover_sheet': cover},
                                self.folder / fix_worker.SOURCE, self.folder)
         self.mdb = self.root / 'AC_1.MDB'
@@ -205,7 +205,7 @@ class FixFlowTests(unittest.TestCase):
         address = ['5 - PRIMARY SCHOOL KATRA', '1-RASULPUR ANSHIK']
         self.assertEqual([cell.value for cell in book['Sheet1'][1]], converter.HEADERS + ['BoothEng', 'SectionEng'])
         self.assertEqual(saved, [row + address for row in self.rows])  # nothing else changed
-        self.assertEqual([cell.value for cell in book['Cover details'][2]], ['a.pdf', '1-मस्जिदिया', f'1-मस्{Z} जिदिया'])
+        self.assertEqual([cell.value for cell in book['Cover details'][2]], ['rolls/a.pdf', '1-मस्जिदिया', f'1-मस्{Z} जिदिया', 2, 4])
         self.assertEqual((self.folder / fix_worker.SOURCE).read_bytes(), original)
         changes = list(csv.DictReader(self.client.get(base + '/download/changes').content.decode('utf-8-sig').splitlines()))
         self.assertEqual([(row['Excel row'], row['EPIC']) for row in changes], [('2', 'ABC0000001'), ('4', 'NEW0000003'), ('2', '')])
@@ -226,6 +226,94 @@ class FixFlowTests(unittest.TestCase):
         self.assertEqual(len(c.load_dictionary(backup)), 2)
         self.post(base + '/apply')
         self.assertEqual(self.client.get(base + '/fix').json()['applied']['voters'], 0)
+
+    def test_links_from_a_word_to_its_voters_and_to_the_mdb(self):
+        base = f'/api/jobs/{self.job}'
+        voters = lambda key, **more: self.client.get(base + '/word-voters', params={'word': key, **more}).json()
+        self.assertFalse(self.client.get(base + '/fix').json()['voters_ready'])
+        self.assertEqual(self.client.get(base + '/word-places').status_code, 400)
+        self.assertEqual(self.client.get(base + '/voter', params={'epic': 'ABC0000001'}).status_code, 400)
+
+        # Without an MDB the page can still show where the voters with a dictionary word are.
+        entry = self.post('/api/dictionary/add', {'entries': [{'scope': 'names', 'wrong': 'कुमार', 'correct': 'कुमारी'}]}).json()['entries'][0]
+        self.post(base + '/voters')
+        state = self.client.get(base + '/fix').json()
+        self.assertEqual((state['state'], state['voters_ready'], state['message']), ('done', True, ''))
+        words = self.client.get(base + '/word-places').json()['words']
+        self.assertEqual(list(words), [entry['id']])
+        first = words[entry['id']]['voter']
+        self.assertEqual((words[entry['id']]['count'], first['epic'], first['page'], first['serial'], first['in_mdb'], first['pdf']),
+                         (1, 'ABC0000002', 3, 1, False, 'a.pdf'))
+        self.assertFalse(first['pdf_ready'])
+        self.assertEqual(self.client.get(base + '/pdf', params={'row': 3}).status_code, 404)
+        (self.folder / 'inputs').mkdir()
+        (self.folder / 'inputs' / '00000.pdf').write_bytes(b'%PDF-1.7 test')
+        server.save_json(self.folder / 'manifest.json', {'files': [{'name': 'rolls/a.pdf', 'path': 'D:\\earlier name\\inputs\\00000.pdf'}]})
+        self.assertTrue(voters(entry['id'])['voters'][0]['pdf_ready'])
+        reply = self.client.get(base + '/pdf', params={'row': 3})
+        self.assertEqual((reply.content, reply.headers['content-type']), (b'%PDF-1.7 test', 'application/pdf'))
+        self.assertTrue(reply.headers['content-disposition'].startswith('inline'))
+        self.assertEqual(self.client.get(base + '/pdf', params={'row': 99}).status_code, 404)
+
+        self.post(base + '/compare', {'path': str(self.mdb)})
+        word = next(item['id'] for item in self.client.get(base + '/suggestions').json()['suggestions'] if item['scope'] == 'names')
+        found = voters(word)
+        self.assertEqual([(v['row'], v['epic'], v['in_mdb'], v['mdb']) for v in found['voters']],
+                         [(2, 'ABC0000001', True, 'रहीमुन्निशा'), (4, 'NEW0000003', False, None)])
+        self.assertEqual((found['voters'][0]['name'], found['more']), (f'रहीमुन्{Z} निशा', False))
+        self.assertEqual(voters(word, offset=1)['voters'], found['voters'][1:])
+        self.assertTrue(self.client.get(base + '/word-places').json()['words'][entry['id']]['voter']['in_mdb'])
+        address = self.post('/api/dictionary/add', {'entries': [{'scope': 'address', 'wrong': 'रसूलपुर', 'correct': 'रसूलपूर'}]}).json()['entries'][0]
+        self.assertEqual([(v['row'], v['address']) for v in voters(address['id'])['voters']], [(row, '1-रसूलपुर आंशिक') for row in (2, 3, 4)])
+        self.assertEqual(self.client.get(base + '/word-voters', params={'word': 'x'}).status_code, 404)
+
+        stored = {'EPIC_NO': 'ABC0000001', 'FM_NAME_V1': 'रहीमुन्निशा', 'LASTNAME_V1': '', 'RLN_FM_NM_V1': 'राम', 'RLN_L_NM_V1': None,
+                  'C_HOUSE_NO_V1': '०१', 'AGE': 35, 'GENDER': 'F', 'PART_NAME_V1': 'कटरा', 'PSBUILDING_NAME_V1': 'कटरा'}
+        with patch.object(server, 'read_mdb_voter', return_value={'table': 'E_DETAIL', 'records': [stored]}) as read:
+            reply = self.client.get(base + '/voter', params={'epic': ' abc0000001 '}).json()
+        read.assert_called_once_with(self.mdb, 'ABC0000001')
+        details = {item['label']: item for item in reply['details']}
+        self.assertEqual([label for label, item in details.items() if item['different']], ['Name'])  # house ०१ is 1, and ages change
+        self.assertEqual((details['Name']['excel'], details['Name']['mdb']), ([f'रहीमुन्{Z} निशा'], ['रहीमुन्निशा']))
+        self.assertEqual((details['Gender']['mdb'], details['Polling station']['mdb']), (['महिला'], ['कटरा']))
+        self.assertEqual(([v['row'] for v in reply['excel']], reply['mdb'], reply['mdb_file']), ([2], [stored], 'AC_1.MDB'))
+        with patch.object(server, 'read_mdb_voter', return_value={'table': 'E_DETAIL', 'records': []}):
+            reply = self.client.get(base + '/voter', params={'epic': 'NEW0000003'}).json()
+        self.assertEqual((reply['mdb'], [v['row'] for v in reply['excel']], reply['different']), ([], [4], False))
+        self.assertEqual(self.client.get(base + '/voter', params={'epic': ' '}).status_code, 400)
+        self.assertEqual(self.client.get('/voter').status_code, 200)
+        # The empty file is not a real MDB, so the separate process must report the problem.
+        self.assertEqual(self.client.get(base + '/voter', params={'epic': 'ABC0000001'}).status_code, 500)
+        self.mdb.unlink()
+        reply = self.client.get(base + '/voter', params={'epic': 'ABC0000001'})
+        self.assertEqual(reply.status_code, 404)
+        self.assertIn('no longer at', reply.json()['detail'])
+
+    def test_phone_numbers_come_from_the_mdb_record_with_the_same_epic(self):
+        for value, number in (('+919876543210', '9876543210'), ('9876543210', '9876543210'), ('098765 43210', '9876543210'),
+                              (9876543210.0, '9876543210'), ('९८७६५४३२१०', '9876543210'), ('9199887766', '9199887766'),
+                              ('9999999999', ''), ('05542-245678', ''), ('12345', ''), (None, '')):
+            self.assertEqual(fix_worker.mobile_number(value), number, value)
+        base, position = f'/api/jobs/{self.job}', converter.HEADERS.index('MobileNo')
+        original = (self.folder / fix_worker.SOURCE).read_bytes()
+        mdb = {'ABC0000001': record('रहीमुन्निशा', mobile='9876543210'), 'ABC0000002': record('अजय कूमार', mobile=''),
+               'XYZ0000009': record('राम', mobile='9876500000')}
+        with patch.object(fix_worker, 'read_mdb', return_value=mdb), \
+                patch.object(server.executor, 'submit', side_effect=lambda f, job, task: fix_worker.main(self.folder, task, self.dictionary)):
+            self.post(base + '/compare', {'path': str(self.mdb)})
+        self.assertEqual(self.client.get(base + '/fix').json()['compared']['counts']['mobiles'], 1)
+        server.save_json(self.folder / 'manifest.json', {'english': 'blank'})  # phone numbers alone are enough to write the Excel
+        self.post(base + '/apply')
+        state = self.client.get(base + '/fix').json()
+        self.assertEqual((state['applied']['mobiles'], state['applied']['cells'], state['fixed_ready']), (1, 0, True), state['message'])
+        self.assertIn('Added 1 phone number from', state['message'])
+        rows = list(openpyxl.load_workbook(self.folder / fix_worker.FIXED)['Sheet1'].iter_rows(min_row=2, values_only=True))
+        self.assertEqual([row[position] for row in rows], ['9876543210', None, None])
+        self.rows[0][position] = '9876543210'
+        self.assertEqual([list(row) for row in rows], self.rows)  # nothing else changed
+        self.assertEqual((self.folder / fix_worker.SOURCE).read_bytes(), original)
+        changes = list(csv.DictReader(self.client.get(base + '/download/changes').content.decode('utf-8-sig').splitlines()))
+        self.assertEqual([(row['EPIC'], row['Column'], row['After']) for row in changes], [('ABC0000001', 'MobileNo', '9876543210')])
 
     def test_empty_dictionary_still_adds_english_unless_it_is_off(self):
         base = f'/api/jobs/{self.job}'

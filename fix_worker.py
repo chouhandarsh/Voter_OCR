@@ -1,21 +1,23 @@
 """Compare a finished conversion with an MDB file, or apply the saved dictionary to it.
 
-Run by the local server as a separate process: fix_worker.py <job folder> compare|apply <dictionary>"""
+Run by the local server as a separate process: fix_worker.py <job folder> compare|apply|voters <dictionary>"""
 import csv
 import json
 from pathlib import Path
+import re
 import sys
 import time
 
 from address_english import ENGLISH_COLUMNS, address_english
 import corrections
+import voter_links
 import voter_pdf_to_excel as converter
 
 SOURCE, FIXED, CHANGES = 'Chunavwala_Combined.xlsx', 'Chunavwala_Combined_fixed.xlsx', 'dictionary_changes.csv'
 COMPARE_COLUMNS = ('Epic', 'House', *corrections.SCOPES['names'], *corrections.SCOPES['address'])
 MDB_COLUMNS = {'epic': 'EPIC_NO', 'first': 'FM_NAME_V1', 'last': 'LASTNAME_V1', 'relative_first': 'RLN_FM_NM_V1',
                'relative_last': 'RLN_L_NM_V1', 'house': 'C_HOUSE_NO_V1', 'section': 'SECTION_NAME_V1',
-               'part': 'PART_NAME_V1', 'building': 'PSBUILDING_NAME_V1'}
+               'part': 'PART_NAME_V1', 'building': 'PSBUILDING_NAME_V1', 'mobile': 'MOBILE_NO'}
 REQUIRED = ('epic', 'first', 'relative_first')
 DERIVED = {'NirvachakName': 'NirvachakNameEng', 'RelativeName': 'RelativeNameEng'}
 
@@ -37,25 +39,19 @@ def read_sheets(path: Path):
     return sheets
 
 
+def mobile_number(value) -> str:
+    """The 10-digit mobile number without +91 or 0, or '' if the text is not an Indian mobile number."""
+    if isinstance(value, float):
+        value = f'{value:.0f}'
+    digits = re.sub(r'\D', '', str(value or '').translate(converter.DIGITS))
+    digits = re.sub(r'^(?:0091|91|0)(?=\d{10}$)', '', digits)
+    return digits if re.fullmatch(r'[6-9]\d{9}', digits) and len(set(digits)) > 1 else ''
+
+
 def read_mdb(path: Path) -> dict[str, dict]:
-    try:
-        import pyodbc
-    except ImportError:
-        raise RuntimeError('The pyodbc package is missing. Run: python -m pip install -r requirements-web.txt')
-    drivers = [name for name in pyodbc.drivers() if 'Access' in name and '.mdb' in name.lower()]
-    if not drivers:
-        raise RuntimeError('Windows has no driver for MDB files. Install the free "Microsoft Access Database '
-                           'Engine 2016 Redistributable" (64-bit), then compare again.')
-    connection = pyodbc.connect(f'DRIVER={{{drivers[-1]}}};DBQ={path};ReadOnly=1', readonly=True)
+    connection, table, present = voter_links.open_voter_table(path, [MDB_COLUMNS[key] for key in REQUIRED])
     try:
         cursor = connection.cursor()
-        tables = [row.table_name for row in cursor.tables(tableType='TABLE')]
-        for table in sorted(tables, key=lambda name: name.upper() != 'E_DETAIL'):
-            present = {row.column_name.upper() for row in connection.cursor().columns(table=table)}
-            if all(MDB_COLUMNS[key] in present for key in REQUIRED):
-                break
-        else:
-            raise RuntimeError('This MDB has no voter table with the columns EPIC_NO, FM_NAME_V1 and RLN_FM_NM_V1.')
         keys = [key for key, column in MDB_COLUMNS.items() if column in present]
         cursor.execute(f'SELECT {", ".join(f"[{MDB_COLUMNS[key]}]" for key in keys)} FROM [{table}]')
         voters, shared = {}, {}
@@ -66,11 +62,13 @@ def read_mdb(path: Path) -> dict[str, dict]:
             for record in batch:
                 item = dict.fromkeys(MDB_COLUMNS, '') | dict(zip(keys, record))
                 if epic := corrections.normal(item['epic']).upper():
+                    earlier = voters.get(epic, {}).get('mobile')
                     voters[epic] = {
                         'name': value(f"{item['first'] or ''} {item['last'] or ''}"),
                         'relative': value(f"{item['relative_first'] or ''} {item['relative_last'] or ''}"),
                         'house': value(item['house']), 'section': value(item['section']),
-                        'part': value(item['part']), 'building': value(item['building'])}
+                        'part': value(item['part']), 'building': value(item['building']),
+                        'mobile': mobile_number(item['mobile']) or earlier or ''}
         return voters
     finally:
         connection.close()
@@ -78,7 +76,8 @@ def read_mdb(path: Path) -> dict[str, dict]:
 
 def run_compare(folder: Path, state: dict, update) -> None:
     update(message='Reading the converted Excel')
-    _, headers, rows = read_sheets(folder / SOURCE)[0]
+    sheets = read_sheets(folder / SOURCE)
+    _, headers, rows = sheets[0]
     positions = [(name, headers.index(name)) for name in COMPARE_COLUMNS if name in headers]
     rows = [{name: row[position] for name, position in positions} for row in rows]
     update(message='Reading the MDB file')
@@ -90,13 +89,50 @@ def run_compare(folder: Path, state: dict, update) -> None:
     counts = result['counts']
     if not counts.get('matched'):
         raise RuntimeError('None of these voter IDs are in the MDB. Choose the MDB of the same constituency.')
-    converter.write_json(folder / 'compare_rows.json', {'truths': result['truths'], 'agree': result['agree']})
+    mobiles = {}
+    for index, row in enumerate(rows):
+        voter = mdb.get(corrections.normal(row.get('Epic')).upper())
+        if voter and voter.get('mobile'):
+            mobiles[str(index)] = voter['mobile']
+    counts['mobiles'] = len(mobiles)
+    converter.write_json(folder / 'compare_rows.json',
+                         {'truths': result['truths'], 'agree': result['agree'], 'mobiles': mobiles})
     converter.write_json(folder / 'suggestions.json', result['suggestions'])
+    update(message='Preparing the voter details')
+    save_voters(folder, sheets, result)
     if state.get('applied'):
         state['applied']['revision'] = ''  # The fixed Excel was made without this comparison.
     update(compared={'mdb': state['mdb'], 'counts': counts, 'suggestions': len(result['suggestions']),
                      'finished_at': time.time()},
            message=f'Comparison finished. {counts["matched"]:,} voters are in both files.')
+
+
+def save_voters(folder: Path, sheets: list, known: dict) -> None:
+    """Save each voter's place in the PDFs and whether the MDB has the voter, for the lists on the page."""
+    _, headers, rows = sheets[0]
+    column = headers.index('Epic') if 'Epic' in headers else None
+    epics = [corrections.normal(row[column]).upper() if column is not None else '' for row in rows]
+    # The comparison has an entry for the name of every voter who is in the MDB.
+    truths, agree = (known.get(key, {}).get('NirvachakName') or {} for key in ('truths', 'agree'))
+    in_mdb = [agree[index] == '1' or str(index) in truths for index in range(len(rows))] if agree else [None] * len(rows)
+    pdfs = []
+    if len(sheets) > 1 and {'Source PDF', 'First Excel row', 'Last Excel row'} <= set(sheets[1][1]):
+        places = [sheets[1][1].index(name) for name in ('First Excel row', 'Last Excel row', 'Source PDF')]
+        pdfs = [place for row in sheets[1][2] if all(place := [row[position] for position in places])]
+    voter_links.write_index(folder / voter_links.INDEX, headers, rows, epics, in_mdb, pdfs)
+
+
+def saved_comparison(folder: Path) -> dict:
+    path = folder / 'compare_rows.json'
+    return json.loads(path.read_text(encoding='utf-8')) if path.is_file() else {}
+
+
+def run_voters(folder: Path, state: dict, update) -> None:
+    """Prepare the voter details for a conversion that does not have them yet."""
+    message = state.pop('previous_message', '')
+    update(message='Preparing the voter details')
+    save_voters(folder, read_sheets(folder / SOURCE), saved_comparison(folder))
+    update(message=message)
 
 
 def add_english_columns(headers: list, rows: list[list]) -> None:
@@ -106,6 +142,20 @@ def add_english_columns(headers: list, rows: list[list]) -> None:
         headers.append(english)
         for row in rows:
             row.append(address_english(row[position]))
+
+
+def add_mobiles(sheet: str, column: dict, rows: list[list], mobiles: dict, changes: list) -> int:
+    """Fill the empty phone numbers of voters whose EPIC number is in the MDB. Returns how many were added."""
+    if 'MobileNo' not in column:
+        return 0
+    position, added = column['MobileNo'], 0
+    for key, number in mobiles.items():
+        row = rows[int(key)]
+        if not row[position]:
+            row[position] = number
+            changes.append([sheet, int(key) + 2, row[column['Epic']], 'MobileNo', '', number])
+            added += 1
+    return added
 
 
 def english_wanted(folder: Path) -> bool:
@@ -118,9 +168,7 @@ def run_apply(folder: Path, dictionary: Path, update) -> None:
     rules = corrections.Rules(entries)
     update(message='Reading the converted Excel')
     sheets = read_sheets(folder / SOURCE)
-    known = {'truths': {}, 'agree': {}}
-    if (folder / 'compare_rows.json').is_file():
-        known = json.loads((folder / 'compare_rows.json').read_text(encoding='utf-8'))
+    known = saved_comparison(folder) or {'truths': {}, 'agree': {}}
     update(message=f'Applying {len(entries):,} dictionary corrections')
     name, headers, rows = sheets[0]
     column = {header: index for index, header in enumerate(headers)}
@@ -160,12 +208,13 @@ def run_apply(folder: Path, dictionary: Path, update) -> None:
                         used.update(entry['id'] for entry in hits)
                         row[position] = fixed
         payload['cover_sheet'] = {'sheet': cover_name, 'headers': cover_headers, 'rows': cover_rows}
+    words = {'cells': len(changes), 'voters': len(voters), 'words': len(used)}
+    phones = add_mobiles(name, column, rows, known.get('mobiles', {}), changes)
     with_english = english_wanted(folder)
     if with_english:
         update(message='Converting addresses and sections to English')
         add_english_columns(headers, rows)
-    applied = {'revision': corrections.revision(entries), 'cells': len(changes), 'voters': len(voters),
-               'words': len(used), 'finished_at': time.time()}
+    applied = {'revision': corrections.revision(entries), **words, 'mobiles': phones, 'finished_at': time.time()}
     if not changes and not with_english:
         for file in (FIXED, CHANGES):
             (folder / file).unlink(missing_ok=True)
@@ -183,7 +232,9 @@ def run_apply(folder: Path, dictionary: Path, update) -> None:
                            for cell in change] for change in changes])
     temporary.replace(folder / FIXED)
     (folder / (CHANGES + '.tmp')).replace(folder / CHANGES)
-    result = f'Corrected {len(changes):,} cells for {len(voters):,} voters.' if changes else 'No wrong words were found.'
+    result = f'Corrected {words["cells"]:,} cells for {words["voters"]:,} voters.' if words['cells'] else 'No wrong words were found.'
+    if phones:
+        result += f' Added {phones:,} phone number{"s" if phones > 1 else ""} from the MDB.'
     update(applied=applied, message=f'{result} The corrected Excel is ready' +
            (', with English addresses and sections.' if with_english else '.'))
 
@@ -199,6 +250,8 @@ def main(folder: Path, task: str, dictionary: Path) -> int:
         update(state='running', message='Starting')
         if task == 'compare':
             run_compare(folder, state, update)
+        elif task == 'voters':
+            run_voters(folder, state, update)
         else:
             run_apply(folder, dictionary, update)
         update(state='done')
